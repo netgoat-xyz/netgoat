@@ -9,6 +9,8 @@ fi
 target="$1"
 binary="$2"
 out_dir="$3"
+mkdir -p "${out_dir}"
+out_dir="$(cd "${out_dir}" && pwd)"
 name="netgoat-agent-${target}"
 stage="${out_dir}/.pkg-${name}/${name}"
 
