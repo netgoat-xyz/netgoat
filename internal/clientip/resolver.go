@@ -92,6 +92,20 @@ func (r *Resolver) ClientIP(req *http.Request) string {
 	return peerText
 }
 
+// TrustedPeer reports whether the direct socket peer is in the configured
+// trusted-proxy set. It is used for trust decisions such as honoring a
+// front-proxy HTTPS signal; forwarding headers alone never qualify.
+func (r *Resolver) TrustedPeer(req *http.Request) bool {
+	if r == nil || req == nil {
+		return false
+	}
+	peer, ok := parseAddress(req.RemoteAddr)
+	if !ok {
+		return false
+	}
+	return r.isTrusted(peer)
+}
+
 func (r *Resolver) isTrusted(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	for _, prefix := range r.trusted {

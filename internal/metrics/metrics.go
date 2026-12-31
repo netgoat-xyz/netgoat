@@ -2,8 +2,11 @@ package metrics
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sort"
@@ -22,6 +25,7 @@ type Recorder struct {
 	requests     atomic.Uint64
 	responses    atomic.Uint64
 	blocked      atomic.Uint64
+	abuseBlocks  atomic.Uint64
 	cacheHits    atomic.Uint64
 	proxyErrors  atomic.Uint64
 	bytesWritten atomic.Uint64
@@ -46,6 +50,7 @@ type Snapshot struct {
 	Requests         uint64            `json:"requests"`
 	Responses        uint64            `json:"responses"`
 	Blocked          uint64            `json:"blocked"`
+	AbuseBlocks      uint64            `json:"abuse_blocks"`
 	CacheHits        uint64            `json:"cache_hits"`
 	ProxyErrors      uint64            `json:"proxy_errors"`
 	BytesWritten     uint64            `json:"bytes_written"`
@@ -100,19 +105,61 @@ func (r *Recorder) RecordBlocked(reason string) {
 	r.mu.Unlock()
 }
 
+func (r *Recorder) RecordAbuseBlock() {
+	r.abuseBlocks.Add(1)
+}
+
 func (r *Recorder) RecordCacheHit() {
 	r.cacheHits.Add(1)
 }
 
 func (r *Recorder) RecordProxyError(err error) {
 	r.proxyErrors.Add(1)
-	message := "upstream proxy failed"
-	if err != nil {
-		message = err.Error()
-	}
 	r.mu.Lock()
-	r.recordErrorLocked("proxy", message)
+	r.recordErrorLocked("proxy", safeProxyErrorMessage(err))
 	r.mu.Unlock()
+}
+
+// safeProxyErrorMessage maps proxy failures to fixed, credential-free labels.
+// Raw transport errors frequently embed upstream URLs, credentials, private
+// hostnames, ports, and query strings; those are surfaced through metrics and
+// telemetry and must never be stored there.
+func safeProxyErrorMessage(err error) string {
+	if err == nil {
+		return "upstream proxy failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "upstream request timed out"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "upstream request timed out"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "upstream closed connection unexpectedly"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
+		return "upstream request timed out"
+	case strings.Contains(lower, "connection refused"):
+		return "upstream connection refused"
+	case strings.Contains(lower, "connection reset") || strings.Contains(lower, "broken pipe"):
+		return "upstream connection reset"
+	case strings.Contains(lower, "no such host") || strings.Contains(lower, "server misbehaving") ||
+		strings.Contains(lower, "name resolution"):
+		return "upstream DNS lookup failed"
+	case strings.Contains(lower, "tls") || strings.Contains(lower, "x509") || strings.Contains(lower, "certificate"):
+		return "upstream TLS handshake failed"
+	case strings.Contains(lower, "redirect"):
+		return "upstream redirect rejected"
+	case strings.Contains(lower, "protocol"):
+		return "upstream protocol error"
+	case strings.Contains(lower, "eof"):
+		return "upstream closed connection unexpectedly"
+	default:
+		return "upstream proxy failed"
+	}
 }
 
 func (r *Recorder) Snapshot() Snapshot {
@@ -156,6 +203,7 @@ func (r *Recorder) Snapshot() Snapshot {
 		Requests:         r.requests.Load(),
 		Responses:        responses,
 		Blocked:          r.blocked.Load(),
+		AbuseBlocks:      r.abuseBlocks.Load(),
 		CacheHits:        r.cacheHits.Load(),
 		ProxyErrors:      r.proxyErrors.Load(),
 		BytesWritten:     r.bytesWritten.Load(),
@@ -167,18 +215,42 @@ func (r *Recorder) Snapshot() Snapshot {
 	}
 }
 
-func (r *Recorder) ServeJSON(w http.ResponseWriter, _ *http.Request) {
+func setMetricsResponseHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+func denyMetricsRequest(w http.ResponseWriter) {
+	setMetricsResponseHeaders(w)
+	http.Error(w, "Forbidden", http.StatusForbidden)
+}
+
+func (r *Recorder) ServeJSON(w http.ResponseWriter, req *http.Request, access *AccessControl) {
+	if access == nil || !access.Allow(req) {
+		denyMetricsRequest(w)
+		return
+	}
+	setMetricsResponseHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(r.Snapshot())
 }
 
-func (r *Recorder) ServePrometheus(w http.ResponseWriter, _ *http.Request) {
+func (r *Recorder) ServePrometheus(w http.ResponseWriter, req *http.Request, access *AccessControl) {
+	if access == nil || !access.Allow(req) {
+		denyMetricsRequest(w)
+		return
+	}
+	setMetricsResponseHeaders(w)
 	snap := r.Snapshot()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 
 	fmt.Fprintf(w, "netgoat_requests_total %d\n", snap.Requests)
 	fmt.Fprintf(w, "netgoat_responses_total %d\n", snap.Responses)
 	fmt.Fprintf(w, "netgoat_blocked_total %d\n", snap.Blocked)
+	fmt.Fprintf(w, "netgoat_abuse_blocks_total %d\n", snap.AbuseBlocks)
 	fmt.Fprintf(w, "netgoat_cache_hits_total %d\n", snap.CacheHits)
 	fmt.Fprintf(w, "netgoat_proxy_errors_total %d\n", snap.ProxyErrors)
 	fmt.Fprintf(w, "netgoat_bytes_written_total %d\n", snap.BytesWritten)

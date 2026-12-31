@@ -18,11 +18,8 @@ Reports about directly exploitable dependency behavior, unsafe defaults, authent
 
 ## Deployment guidance
 
-- A missing `config.yml` is fatal. Plaintext HTTP is limited to loopback unless `allow_insecure_public_http` is set; use TLS for public traffic.
-- Keep control-plane or telemetry administration on loopback or behind an authenticated TLS proxy.
+- Use TLS for public traffic and keep control-plane or telemetry administration on loopback or behind an authenticated TLS proxy.
 - Do not use placeholder secrets. Bootstrap users explicitly with a unique password of at least 12 characters.
 - Configure `trusted_proxies` narrowly; forwarding headers are ignored by default.
 - Keep SQLite databases, recovery snapshots, `.env`, private keys, telemetry IDs, and AI model artifacts out of source control.
 - Leave optional telemetry disabled unless you operate and trust its configured destination.
-
-The production checklist (TLS terminate, bootstrap auth before routes, empty `routes: {}`, listen vs `allow_insecure_public_http`, `trusted_proxies`, and the secret table) and metrics scrape/alert basics are in [docs/operations.md](docs/operations.md). Tagging and the alpha→beta security gate are in [docs/release.md](docs/release.md). Do not duplicate those lists here.

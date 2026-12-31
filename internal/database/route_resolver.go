@@ -52,6 +52,11 @@ type cachedRoute struct {
 	pathRouteKey    string
 	targets         []RouteTarget
 	matcher         domainMatcher
+	// ownerUserIDs are the accounts that own this host through
+	// user_proxy_records. Ownership is an authorization boundary for per-user
+	// domains, so it is loaded with the immutable snapshot and never queried
+	// on the request path.
+	ownerUserIDs []int
 }
 
 type domainMatcher struct {
@@ -275,6 +280,26 @@ func loadRouteSnapshot(db *sql.DB) (*routeSnapshot, error) {
 		return nil, fmt.Errorf("close active route targets query: %w", err)
 	}
 
+	// Attribute per-user domain ownership to the hosts those records own.
+	// This is what makes "a user owns this domain" enforceable at request time
+	// instead of merely descriptive. A host claimed by exactly one account is
+	// that account's; a host claimed by several keeps all claimants so the
+	// request path can accept any of them.
+	ownersByHost, err := loadDomainOwners(tx)
+	if err != nil {
+		return nil, err
+	}
+	for _, route := range routeOrder {
+		if route.routeType != "domain" {
+			// Wildcard and regex patterns have no single concrete host, so they
+			// cannot be attributed an owner without guessing.
+			continue
+		}
+		if ids := lookupDomainOwners(ownersByHost, route.domain); len(ids) > 0 {
+			route.ownerUserIDs = ids
+		}
+	}
+
 	for _, route := range routeOrder {
 		if len(route.targets) == 0 && route.targetURL != "" {
 			route.targets = []RouteTarget{{URL: route.targetURL, HealthCheck: "http"}}
@@ -320,6 +345,69 @@ func loadRouteSnapshot(db *sql.DB) (*routeSnapshot, error) {
 		return nil, fmt.Errorf("commit route snapshot: %w", err)
 	}
 	return snapshot, nil
+}
+
+// lookupDomainOwners finds the owners of host, falling back to the closest
+// parent label written in user_proxy_records. Ownership is recorded against the
+// domain a user registered, while routes also exist for its subdomains; without
+// this walk a subdomain of an owner-restricted domain would resolve to "no
+// owner" and lock the legitimate owner out. The walk stops at a label boundary,
+// so "notexample.com" never inherits from "example.com".
+func lookupDomainOwners(ownersByHost map[string][]int, rawHost string) []int {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
+	for host != "" {
+		if ids, ok := ownersByHost[host]; ok && len(ids) > 0 {
+			return append([]int(nil), ids...)
+		}
+		dot := strings.IndexByte(host, '.')
+		if dot < 0 {
+			return nil
+		}
+		host = host[dot+1:]
+	}
+	return nil
+}
+
+// loadDomainOwners maps a lower-cased host to the accounts that own it via a
+// per-user domain record. Only active records participate, so disabling a
+// record also removes its ownership claim.
+func loadDomainOwners(tx *sql.Tx) (map[string][]int, error) {
+	rows, err := tx.Query(`
+		SELECT LOWER(TRIM(domain)), user_id
+		FROM user_proxy_records
+		WHERE active = 1
+		ORDER BY domain ASC, user_id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("load domain owners: %w", err)
+	}
+	defer rows.Close()
+
+	owners := make(map[string][]int)
+	for rows.Next() {
+		var host string
+		var userID int
+		if err := rows.Scan(&host, &userID); err != nil {
+			return nil, fmt.Errorf("scan domain owner: %w", err)
+		}
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if host == "" || userID <= 0 {
+			continue
+		}
+		seen := false
+		for _, existing := range owners[host] {
+			if existing == userID {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			owners[host] = append(owners[host], userID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate domain owners: %w", err)
+	}
+	return owners, nil
 }
 
 func newRouteSnapshot() *routeSnapshot {
@@ -384,14 +472,16 @@ func (r *cachedRoute) domainMatch(routeKey string) *RouteMatch {
 		CertificatePEM: r.certificatePEM,
 		PrivateKeyPEM:  r.privateKeyPEM,
 		Policy:         r.policy.Clone(),
+		OwnerUserIDs:   append([]int(nil), r.ownerUserIDs...),
 	}
 }
 
 func (r *cachedRoute) pathMatch() *RouteMatch {
 	return &RouteMatch{
-		RouteKey: r.pathRouteKey,
-		Targets:  cloneRouteTargets(r.targets),
-		Policy:   r.policy.Clone(),
+		RouteKey:     r.pathRouteKey,
+		Targets:      cloneRouteTargets(r.targets),
+		Policy:       r.policy.Clone(),
+		OwnerUserIDs: append([]int(nil), r.ownerUserIDs...),
 	}
 }
 

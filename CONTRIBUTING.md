@@ -6,7 +6,7 @@ Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Report v
 
 ## Development setup
 
-1. Install Go 1.25 or newer and a C toolchain for the SQLite driver.
+1. Install Go 1.27 or newer. The agent uses pure-Go SQLite (`modernc.org/sqlite`); no C toolchain is required.
 2. Fork and clone the repository.
 3. Create a focused branch such as `fix/cache-revalidation` or `feat/routing-policy`.
 4. Keep secrets, generated databases, recovery snapshots, model files, and telemetry identifiers out of Git.
@@ -42,14 +42,10 @@ Use [Conventional Commits](https://www.conventionalcommits.org/) with a useful s
 
 ```text
 fix(proxy): preserve upstream base paths
-perf(waf): compile expressions during configuration reload
+perf(waf): compile WAFScript rules during configuration reload
 docs(readme): distinguish shipped features from roadmap
 ```
 
 Explain why the change is needed, its security or performance impact, and how it was verified. Link the relevant issue or discussion when one exists. Maintainers may ask that a large feature be discussed before implementation so its configuration and compatibility surface can be agreed first.
 
 By contributing, you agree that your contribution is licensed under this repository's [AGPL-3.0 license](LICENSE).
-
-## Releases
-
-Tagging, changelog discipline, and the alpha→beta gate are in [docs/release.md](docs/release.md). If a change is operator-visible, add a line under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md). Maintainers cut `vX.Y.Z[-prerelease]` tags so the release-agent workflow runs; do not push tags from a drive-by docs change.

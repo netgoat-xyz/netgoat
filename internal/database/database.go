@@ -600,16 +600,11 @@ func seedDefaults(db *sql.DB) error {
 			Expression string
 			Priority   int
 		}{
-			{"Block Admin", `Path startsWith "/admin"`, 10},
-			{"Block SQL Injection (Path)", `Path matches ".*(?i)(union\\s+select|waitfor\\s+delay|1=1|--|;).*$"`, 20},
-			{"Block SQL Injection (Query)", `RawQuery matches "(?i)(union\\s+select|waitfor\\s+delay|1=1|--|;)"`, 20},
-			{"Block XSS (Path)", `Path matches "(?i)(<script>|javascript:|onerror=)"`, 20},
-			{"Block XSS (Query)", `RawQuery matches "(?i)(<script>|javascript:|onerror=)"`, 20},
-			{"Block Path Traversal", `Path matches "(?:\\.\\./|\\.\\.\\\\)"`, 20},
-			{"Block Path Traversal (Path Encoded)", `Path matches ".*(?i)(%2e%2e%2f|%2e%2e%5c).*$"`, 20},
-			{"Block Path Traversal (Query)", `RawQuery matches "(?:\\.\\./|\\.\\.\\\\)"`, 20},
-			{"Block Path Traversal (Query Encoded)", `RawQuery matches ".*(?i)(%2e%2e%2f|%2e%2e%5c).*$"`, 20},
-			{"Block SSRF Metadata & Localhost", `RawQuery matches "(?i)(169\\.254\\.169\\.254|127\\.0\\.0\\.1|localhost)"`, 20},
+			{"Block Admin", `request.path matches "(?i)^/admin"`, 10},
+			{"Block SQL Injection", `request.path matches "(?i)(union\\s+select|waitfor\\s+delay|or\\s+1=1|'\\s*or\\s*'|--)" or request.query["q"] matches "(?i)(union\\s+select|waitfor\\s+delay|or\\s+1=1|'\\s*or\\s*'|--)"`, 20},
+			{"Block XSS", `request.path matches "(?i)(<script|javascript:|onerror\\s*=|onload\\s*=)" or request.query["q"] matches "(?i)(<script|javascript:|onerror\\s*=|onload\\s*=)"`, 20},
+			{"Block Path Traversal", `request.path contains ".."`, 20},
+			{"Block SSRF Metadata", `request.path contains "169.254.169.254" or request.query["next"] contains "169.254.169.254" or request.query["url"] contains "169.254.169.254"`, 20},
 		}
 
 		for _, rule := range rules {
@@ -680,6 +675,10 @@ type RouteMatch struct {
 	CertificatePEM string
 	PrivateKeyPEM  string
 	Policy         policy.RoutePolicy
+	// OwnerUserIDs lists accounts that own this host through a per-user domain
+	// record. It is empty for administrator-defined routes, which are not
+	// subject to ownership checks.
+	OwnerUserIDs []int
 }
 
 func loadRouteTargets(db *sql.DB, routeID int) ([]RouteTarget, error) {

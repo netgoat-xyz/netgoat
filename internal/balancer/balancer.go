@@ -186,6 +186,39 @@ func requestHasBody(r *http.Request) bool {
 	return r.ContentLength != 0 || len(r.TransferEncoding) > 0
 }
 
+// copyBufferPool recycles the response-copy buffers ReverseProxy uses. Without
+// it, httputil allocates a fresh 32 KiB slice for every proxied response, which
+// made buffer churn the single largest source of garbage (and therefore GC CPU)
+// under load. Buffers are fixed-size, so pooling is safe and attributable.
+var copyBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+// copyBufferPoolAdapter satisfies httputil.BufferPool using a sync.Pool.
+//
+// Get MUST return a slice with non-zero length. httputil's copyBuffer does
+// `if len(buf) == 0 { buf = make([]byte, 32*1024) }`, so a length-zero return
+// silently defeats the pool and re-allocates 32 KiB per response anyway.
+type copyBufferPoolAdapter struct{}
+
+func (copyBufferPoolAdapter) Get() []byte {
+	buf := copyBufferPool.Get().(*[]byte)
+	return *buf
+}
+
+func (copyBufferPoolAdapter) Put(buf []byte) {
+	// Only recycle buffers that still hold exactly the pooled capacity; drop
+	// anything that grew so a single large response cannot pin memory.
+	if cap(buf) != 32*1024 {
+		return
+	}
+	full := buf[:cap(buf)]
+	copyBufferPool.Put(&full)
+}
+
 func (p *ProxyHandler) proxyFor(targetURL string) (*httputil.ReverseProxy, *url.URL, error) {
 	parsed, err := url.Parse(targetURL)
 	if err != nil {
@@ -202,6 +235,10 @@ func (p *ProxyHandler) proxyFor(targetURL string) (*httputil.ReverseProxy, *url.
 	proxy = httputil.NewSingleHostReverseProxy(parsed)
 	if p.Transport != nil {
 		proxy.Transport = p.Transport
+	}
+	// Reuse copy buffers instead of allocating 32 KiB per response.
+	if proxy.BufferPool == nil {
+		proxy.BufferPool = &copyBufferPoolAdapter{}
 	}
 	p.ProxyCacheMu.Lock()
 	if existing, ok := p.ProxyCache[targetURL]; ok {

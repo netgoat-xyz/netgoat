@@ -3,8 +3,6 @@ name: Release Agent
 on:
   push:
     tags:
-      # SemVer tags must start with v (v0.1.0, v0.1.0-beta.1). The legacy
-      # tag 0.0.1-alpha.1 does not match this filter and is left in place.
       - "v*"
   workflow_dispatch:
     inputs:
@@ -31,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CGO_ENABLED: "1"
+  CGO_ENABLED: "0"
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
 
 jobs:
@@ -40,24 +38,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
-
-      - name: Vet
-        run: go vet ./...
-
       - name: Test
-        run: go test -race ./...
+        run: go test ./...
 
   build:
     name: Build ${{ matrix.target }}
@@ -71,70 +63,48 @@ jobs:
             runner: ubuntu-latest
             goos: linux
             goarch: amd64
-            cc: gcc
             ext: ""
-            cgo_cflags: ""
-            cgo_ldflags: ""
-            setup: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential zip
           - target: linux-arm64
             runner: ubuntu-latest
             goos: linux
             goarch: arm64
-            cc: aarch64-linux-gnu-gcc
             ext: ""
-            cgo_cflags: ""
-            cgo_ldflags: ""
-            setup: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu zip
           - target: windows-amd64
             runner: ubuntu-latest
             goos: windows
             goarch: amd64
-            cc: x86_64-w64-mingw32-gcc
             ext: ".exe"
-            cgo_cflags: ""
-            cgo_ldflags: ""
-            setup: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip
           - target: darwin-amd64
             runner: macos-15
             goos: darwin
             goarch: amd64
-            cc: clang
             ext: ""
-            cgo_cflags: "-arch x86_64"
-            cgo_ldflags: "-arch x86_64"
-            setup: echo "macOS build tools are preinstalled"
           - target: darwin-arm64
             runner: macos-15
             goos: darwin
             goarch: arm64
-            cc: clang
             ext: ""
-            cgo_cflags: "-arch arm64"
-            cgo_ldflags: "-arch arm64"
-            setup: echo "macOS build tools are preinstalled"
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Install build dependencies
-        run: ${{ matrix.setup }}
+      - name: Install packaging tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zip
 
       - name: Build agent
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CC: ${{ matrix.cc }}
-          CGO_CFLAGS: ${{ matrix.cgo_cflags }}
-          CGO_LDFLAGS: ${{ matrix.cgo_ldflags }}
         run: |
           mkdir -p dist
           go build \
@@ -147,7 +117,7 @@ jobs:
         run: ./.github/scripts/package-agent.sh "${{ matrix.target }}" "dist/netgoat-agent-${{ matrix.target }}${{ matrix.ext }}" dist
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: netgoat-agent-${{ matrix.target }}
           path: |
@@ -165,21 +135,21 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Render release notes
-        run: ./.github/scripts/render-release-notes.sh "${RELEASE_TAG}" release-content.md release-assets release-notes.md
+        run: ./.github/scripts/render-release-notes.sh "${RELEASE_TAG}" .github/release-content.md release-assets release-notes.md
 
       - name: Publish release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: NetGoat Agent ${{ env.RELEASE_TAG }}

@@ -138,7 +138,9 @@ type AgentModelConfig struct {
 	Enabled       bool    `json:"enabled"`
 	Threshold     float64 `json:"threshold"`
 	ModelPath     string  `json:"model_path"`
+	ModelSHA256   string  `json:"model_sha256"`
 	ScalerPath    string  `json:"scaler_path"`
+	ScalerSHA256  string  `json:"scaler_sha256"`
 	PythonScript  string  `json:"python_script"`
 	FeatureHeader string  `json:"feature_header"`
 }
@@ -163,16 +165,31 @@ type AgentDynamicRulesConfig struct {
 	MaxExecutionMilliseconds int                    `json:"max_execution_milliseconds"`
 }
 
+// AgentAbuseDetectionConfig is the bounded behavioral abuse policy. Signals,
+// weights, and the sliding-window state machine stay compiled into the agent;
+// the control plane publishes only numeric bounds and an IP/CIDR allowlist.
+type AgentAbuseDetectionConfig struct {
+	Enabled              bool     `json:"enabled"`
+	WindowSeconds        int      `json:"window_seconds"`
+	Threshold            int      `json:"threshold"`
+	BlockSeconds         int      `json:"block_seconds"`
+	MaxBlockSeconds      int      `json:"max_block_seconds"`
+	RepeatOffenseSeconds int      `json:"repeat_offense_seconds"`
+	MaxTrackedClients    int      `json:"max_tracked_clients"`
+	Allowlist            []string `json:"allowlist"`
+}
+
 type AgentConfigData struct {
-	Cache        AgentCacheConfig        `json:"cache"`
-	RateLimit    AgentRateLimitConfig    `json:"rate_limit"`
-	RequestQueue AgentRequestQueueConfig `json:"request_queue"`
-	Bandwidth    AgentBandwidthConfig    `json:"bandwidth"`
-	Metrics      AgentMetricsConfig      `json:"metrics"`
-	KodaWaf      AgentModelConfig        `json:"koda_waf"`
-	Koda2        AgentModelConfig        `json:"koda_2"`
-	DynamicRules AgentDynamicRulesConfig `json:"dynamic_rules"`
-	present      bool
+	Cache          AgentCacheConfig          `json:"cache"`
+	RateLimit      AgentRateLimitConfig      `json:"rate_limit"`
+	RequestQueue   AgentRequestQueueConfig   `json:"request_queue"`
+	Bandwidth      AgentBandwidthConfig      `json:"bandwidth"`
+	AbuseDetection AgentAbuseDetectionConfig `json:"abuse_detection"`
+	Metrics        AgentMetricsConfig        `json:"metrics"`
+	KodaWaf        AgentModelConfig          `json:"koda_waf"`
+	Koda2          AgentModelConfig          `json:"koda_2"`
+	DynamicRules   AgentDynamicRulesConfig   `json:"dynamic_rules"`
+	present        bool
 }
 
 func (c AgentConfigData) IsZero() bool {
@@ -336,6 +353,7 @@ func (s *ConfigSnapshot) copy() *ConfigSnapshot {
 
 	agentConfig := s.AgentConfig
 	agentConfig.DynamicRules.Rules = append([]AgentDynamicRuleData(nil), s.AgentConfig.DynamicRules.Rules...)
+	agentConfig.AbuseDetection.Allowlist = append([]string(nil), s.AgentConfig.AbuseDetection.Allowlist...)
 
 	return &ConfigSnapshot{
 		Version:               s.Version,

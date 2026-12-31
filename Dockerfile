@@ -4,6 +4,7 @@ FROM golang:1.27-alpine AS build
 RUN apk add --no-cache git
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY wafl ./wafl
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY . .
@@ -14,9 +15,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM busybox:1.38.0-musl AS healthcheck
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 LABEL org.opencontainers.image.description="Minimal hardened NetGoat edge proxy runtime" \
-      org.opencontainers.image.base.name="gcr.io/distroless/static-debian12:nonroot" \
+      org.opencontainers.image.base.name="gcr.io/distroless/static-debian13:nonroot" \
       org.opencontainers.image.source="https://github.com/netgoat-xyz/netgoat"
 WORKDIR /app
 COPY --from=healthcheck /bin/busybox /busybox
@@ -28,10 +29,5 @@ USER nonroot:nonroot
 EXPOSE 8080
 ENV NO_COLOR=1 \
     GOMEMLIMIT=192MiB
-# TCP liveness probe: the agent answers 404/405 for unconfigured hosts and
-# paths, so an HTTP status check would report a healthy server as failing.
-# The probe port follows NETGOAT_HEALTHCHECK_PORT because the mounted
-# config.yml can move the listener (ssl.enabled, or a custom listen address).
-HEALTHCHECK --interval=15s --timeout=5s --retries=10 --start-period=25s \
-  CMD ["/busybox", "sh", "-c", "/busybox nc -z 127.0.0.1 \"${NETGOAT_HEALTHCHECK_PORT:-8080}\""]
+HEALTHCHECK --interval=15s --timeout=5s --retries=10 --start-period=25s CMD ["/busybox", "wget", "-qO-", "http://127.0.0.1:8080/__netgoat/metrics"]
 ENTRYPOINT ["/app/netgoat"]

@@ -33,13 +33,13 @@ DEFAULT_ADMIN_HASH = "$2a$10$qxhmdluck7osE8nR1bwcZeUloJOnFksfPoWvUT2wkDKQIhvoSWX
 
 
 DEFAULT_WAF_RULES = [
-    ("Block Admin", 'Path startsWith "/admin"', "BLOCK", 10),
-    ("Block SQL Injection (Path)", r'Path matches ".*(?i)(union\\s+select|waitfor\\s+delay|1=1|--|;).*$"', "BLOCK", 20),
-    ("Block SQL Injection (Query)", r'RawQuery matches "(?i)(union\\s+select|waitfor\\s+delay|1=1|--|;)"', "BLOCK", 20),
-    ("Block XSS (Path)", r'Path matches "(?i)(<script>|javascript:|onerror=)"', "BLOCK", 20),
-    ("Block XSS (Query)", r'RawQuery matches "(?i)(<script>|javascript:|onerror=)"', "BLOCK", 20),
-    ("Block Path Traversal", r'Path matches "(?:\\.\\./|\\.\\.\\\\)"', "BLOCK", 20),
-    ("Block SSRF Metadata & Localhost", r'RawQuery matches "(?i)(169\\.254\\.169\\.254|127\\.0\\.0\\.1|localhost)"', "BLOCK", 20),
+    ("Block Admin", 'request.path starts_with "/admin"', "BLOCK", 10),
+    ("Block SQL Injection (Path)", r'request.path matches "(?i)(union\\s+select|waitfor\\s+delay|1=1|--|;)"', "BLOCK", 20),
+    ("Block SQL Injection (Query)", r'request.query["q"] matches "(?i)(union\\s+select|waitfor\\s+delay|1=1|--|;)"', "BLOCK", 20),
+    ("Block XSS (Path)", r'request.path matches "(?i)(<script>|javascript:|onerror=)"', "BLOCK", 20),
+    ("Block XSS (Query)", r'request.query["q"] matches "(?i)(<script>|javascript:|onerror=)"', "BLOCK", 20),
+    ("Block Path Traversal", r'request.path matches "(?:\\.\\./|\\.\\.\\\\)"', "BLOCK", 20),
+    ("Block SSRF Metadata & Localhost", r'request.query["next"] matches "(?i)(169\\.254\\.169\\.254|127\\.0\\.0\\.1|localhost)"', "BLOCK", 20),
 ]
 
 
@@ -616,7 +616,7 @@ def render_demo_html(state: DemoState) -> str:
             <input id="ruleName" value="Block Demo Header">
           </label>
           <label>Expression
-            <textarea id="ruleExpression">Headers["X-Demo-Block"][0] == "1"</textarea>
+            <textarea id="ruleExpression">header["X-Demo-Block"].raw == "1"</textarea>
           </label>
           <div class="row">
             <label style="flex: 1">Priority
