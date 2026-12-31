@@ -26,6 +26,7 @@ const (
 	defaultInterval = 5 * time.Minute
 	idFilename      = ".telemetry-id"
 	maxResponseBody = 4 << 10
+	maxInstanceID   = 160
 )
 
 type Config struct {
@@ -158,7 +159,7 @@ func (t *Client) Start() {
 		t.active.Store(true)
 		t.wg.Add(1)
 		go t.run()
-		log.Info().Str("endpoint", t.endpoint).Msg("Opt-in telemetry started")
+		log.Info().Str("endpoint", t.endpoint).Str("instance_id", t.instanceID).Msg("Opt-in telemetry started")
 	})
 }
 
@@ -248,6 +249,17 @@ func validateEndpoint(endpoint string) error {
 }
 
 func (t *Client) loadOrCreateID() (string, error) {
+	if configured := strings.TrimSpace(os.Getenv("NETGOAT_INSTANCE_ID")); configured != "" {
+		if len(configured) > maxInstanceID {
+			return "", fmt.Errorf("NETGOAT_INSTANCE_ID exceeds %d bytes", maxInstanceID)
+		}
+		for _, char := range configured {
+			if char < 0x20 || char == 0x7f {
+				return "", errors.New("NETGOAT_INSTANCE_ID contains control characters")
+			}
+		}
+		return configured, nil
+	}
 	path := filepath.Join(t.cfg.DataDir, idFilename)
 	data, err := os.ReadFile(path)
 	if err == nil {

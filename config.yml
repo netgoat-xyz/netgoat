@@ -1,25 +1,18 @@
 debug_logs: false
 debug_overlay: false  # Enable only while diagnosing HTML responses.
+# One structured log line per request. Disable to cut per-request logging
+# cost on very high-traffic edges; security events (WAF matches, challenge
+# decisions, blocked requests, proxy errors) are logged regardless. When
+# stderr is not a terminal the agent emits JSON; interactive runs use
+# colourised console output.
+access_log:
+  enabled: true
 honeypot: true
 # Only these direct proxy IPs/CIDRs may supply client forwarding headers.
 # trusted_proxies: ["127.0.0.1", "10.0.0.0/8"]
 trusted_proxies: []
-# Plaintext HTTP is bound to loopback so copying this file cannot become a
-# public unauthenticated reverse proxy. A non-loopback address without TLS
-# is refused unless allow_insecure_public_http is set.
-listen: "127.0.0.1:8080"
-allow_insecure_public_http: false
 auth:
   enabled: false
-# Pinned Web Bot Auth skip lane. Empty pins fail open to session-bound PoW.
-# HMAC key: NETGOAT_CHALLENGE_SECRET or DiamondKey. If neither is set, an
-# ephemeral process key is used and the verified set is not kept across restarts.
-# pinned_directories must be https JWKS URLs; the agent never fetches an
-# unlisted Signature-Agent location.
-bot_auth:
-  enabled: true
-  pinned_directories: []  # e.g. ["https://example.invalid/.well-known/web-bot-auth"]
-  jwks_cache_seconds: 300
 ssl:
   enabled: false
   cert_file: "cert.pem"
@@ -74,6 +67,25 @@ cloudflare:
     # - tunnel:
     #     name: "netgoat"
     #     config_src: "cloudflare"
+
+# Visual/UA puzzles are not used. Unsigned clients receive a small proof of
+# work only on TLS connections terminated by this agent. Difficulty rises with
+# in-flight challenges and with an observed browser-stack mismatch, never from
+# the User-Agent category alone. NETGOAT_POW_SECRET may contain a base64-encoded
+# 32-byte secret; when omitted, a fresh process-local secret is generated.
+challenge:
+  base_difficulty: 16
+  max_difficulty: 22
+  mismatch_bump: 2
+  load_step: 128
+  ttl_seconds: 90
+  verified_ttl_seconds: 120
+  web_bot_auth:
+    # Exact HTTPS directory URLs only. An empty list means no signature skips.
+    pinned_directories: []
+    jwks_cache_seconds: 300
+    clock_skew_seconds: 30
+    max_signature_lifetime_seconds: 300
     # Example tunnel update:
     # - tunnel_id: "01234567-89ab-cdef-0123-456789abcdef"
     #   tunnel:
@@ -132,15 +144,19 @@ cache:
   max_body_bytes: 1048576
 
 # Per-client token-bucket rate limiting. Key can be ip, host, route, or global.
+# Enabled by default so a single client cannot monopolise the edge. Raise or
+# tune the limits for legitimate high-volume clients; a value of 0 falls back
+# to the limiter defaults rather than disabling enforcement.
 rate_limit:
-  enabled: false
-  requests_per_minute: 120
-  burst: 60
+  enabled: true
+  requests_per_minute: 1200
+  burst: 200
   key: "ip"
 
 # Bounded in-process request queue for backpressure during traffic spikes.
+# Long-lived upgrades (WebSocket) and SSE requests bypass the queue.
 request_queue:
-  enabled: false
+  enabled: true
   max_concurrent: 256
   max_queued: 512
   timeout_seconds: 5
@@ -151,6 +167,27 @@ bandwidth:
   bytes_per_second: 1048576
   burst_bytes: 1048576
   key: "ip"
+
+# Bounded per-client behavioral scoring. Weighted signals (suspicious paths,
+# honeypot triggers, WAF/Koda/GoatAI blocks, auth failures, rate limits,
+# forbidden responses, unresolved routes, challenge failures) accumulate in a
+# sliding window. Crossing the threshold blocks the client with 429 and
+# Retry-After; repeat offenses inside repeat_offense_seconds double the block
+# duration up to max_block_seconds. Allowlisted addresses/prefixes are never
+# tracked; invalid live allowlists disable the detector until corrected.
+abuse_detection:
+  enabled: true
+  window_seconds: 60
+  threshold: 20
+  block_seconds: 300
+  max_block_seconds: 3600
+  repeat_offense_seconds: 1800
+  max_tracked_clients: 4096
+  allowlist: []
+  # Example allowlist entries (exact addresses or CIDR prefixes):
+  # - "127.0.0.1"
+  # - "10.0.0.0/8"
+  # - "2001:db8::/32"
 
 # Runtime traffic counters. Prometheus format is also exposed at <path>.prom.
 metrics:
@@ -168,6 +205,12 @@ api:
   connection_timeout: 10        # Seconds to wait for API responses
   max_retry_interval: 120       # Maximum seconds between reconnection attempts
 
+# Central administrative service gate.
+# Leave this disabled for a fully local deployment, even if API or telemetry
+# endpoints are populated.
+cas:
+  enabled: false
+
 # Optional: AI-based anomaly detection (local Keras model + scaler)
 anomaly:
   enabled: false
@@ -183,7 +226,11 @@ koda_waf:
   enabled: false
   threshold: 0.7
   model_path: "ai/smart_waf_model.pkl"
+  # Required when enabled; mutable remote pickle artifacts are never loaded
+  # without an exact operator-reviewed digest.
+  model_sha256: ""
   scaler_path: "ai/model_features.pkl"
+  scaler_sha256: ""
   python_script: "ai/koda_waf_server.py"
   feature_header: "X-KodaWaf-Features"
 
@@ -193,7 +240,9 @@ koda_2:
   enabled: false
   threshold: 0.7
   model_path: "ai/koda2.keras"
+  model_sha256: ""
   scaler_path: "ai/koda2_scaler.pkl"
+  scaler_sha256: ""
   python_script: "ai/koda2_server.py"
   feature_header: "X-Koda2-Features"
 
@@ -207,7 +256,7 @@ koda_2:
 
 # No upstream is reachable from the shipped configuration. Add routes only
 # after deciding how clients will authenticate and which networks may reach
-# the listen address. In particular, a route to 127.0.0.1 exposes that
+# the :8080 listener. In particular, a route to 127.0.0.1 exposes that
 # loopback-only service to every client that can reach NetGoat.
 routes: {}
 health:

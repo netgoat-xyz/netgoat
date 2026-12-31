@@ -1,4 +1,7 @@
-# Local agent state and secrets — keep the build context lean.
+# Local agent state / secrets — keep build context lean
+.git
+**/.git
+.github
 database/
 *.pem
 *.key
@@ -6,9 +9,10 @@ database/
 .env.*
 Dockerfile
 docker-compose.yml
+netgoat
+*.exe
 **/*_test.go
 **/testdata/
 ai/
 docs/
-.git
-.github
+scripts/

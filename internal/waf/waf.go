@@ -1,87 +1,94 @@
 package waf
 
 import (
+	"bytes"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 
-	"github.com/expr-lang/expr"
-	"github.com/expr-lang/expr/vm"
 	"github.com/rs/zerolog/log"
-	"netgoat.xyz/agent/internal/fingerprint"
+	"netgoat.xyz/wafscript"
 )
 
-// WAFContext defines the variables exposed to the rule engine.
-type WAFContext struct {
-	IP         string
-	Host       string
-	Method     string
-	Path       string
-	Query      map[string][]string
-	RawQuery   string
-	Headers    map[string][]string
-	StackClass string
+const (
+	ruleBodyTooLarge   = "request-body-inspection-limit"
+	ruleBodyReadFailed = "request-body-read-failed"
+)
+
+var (
+	errInspectBodyTooLarge = errors.New("request body exceeds WAF inspection limit")
+	errInspectBodyUnread   = errors.New("request body could not be read for WAF inspection")
+)
+
+type compiled struct {
+	prog *wafscript.Program
 }
 
-type compiledRule struct {
-	name    string
-	action  string
-	program *vm.Program
-}
-
-type compiledRules struct {
-	items []compiledRule
-}
-
-// Engine evaluates an immutable, precompiled rule set. Reload builds a full
-// replacement before publishing it, so requests never observe partial updates.
+// Engine evaluates an immutable, precompiled WAFScript program. Reload builds
+// a full replacement before publishing it, so requests never observe partial updates.
 type Engine struct {
-	rules atomic.Pointer[compiledRules]
+	state atomic.Pointer[compiled]
 }
 
 func NewEngine() *Engine {
 	engine := &Engine{}
-	engine.rules.Store(&compiledRules{})
+	engine.state.Store(&compiled{prog: emptyProgram()})
 	return engine
 }
 
-// Reload compiles all database rules and atomically swaps them into service.
-// The previous rule set remains active if any rule cannot be loaded.
+func emptyProgram() *wafscript.Program {
+	prog, err := wafscript.CompileRules(nil)
+	if err != nil {
+		return nil
+	}
+	return prog
+}
+
+// Reload compiles all database rules into one WAFScript program and atomically
+// swaps it into service. The previous program remains active if compile fails.
 func (e *Engine) Reload(db *sql.DB) error {
-	rows, err := db.Query("SELECT name, expression, action FROM waf_rules ORDER BY priority DESC, id ASC")
+	rows, err := db.Query("SELECT name, expression, action, priority FROM waf_rules ORDER BY priority DESC, id ASC")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
-	next := &compiledRules{}
+	var rules []wafscript.RuleInput
 	for rows.Next() {
 		var name, expression, action string
-		if err := rows.Scan(&name, &expression, &action); err != nil {
+		var priority int
+		if err := rows.Scan(&name, &expression, &action, &priority); err != nil {
 			return err
 		}
 		action = strings.ToUpper(strings.TrimSpace(action))
 		if !ValidAction(action) {
 			return fmt.Errorf("compile WAF rule %q: unsupported action %q", name, action)
 		}
-		program, err := compileExpression(expression)
-		if err != nil {
-			return fmt.Errorf("compile WAF rule %q: %w", name, err)
-		}
-		next.items = append(next.items, compiledRule{
-			name:    name,
-			action:  action,
-			program: program,
+		rules = append(rules, wafscript.RuleInput{
+			Name:     name,
+			When:     expression,
+			Action:   action,
+			Priority: priority,
+			// Compile database rules at the latest phase so every supported
+			// request field remains available. Program.Needs still controls
+			// whether the body is read; string heuristics over rule source
+			// cannot reliably determine that.
+			Phase: "request_body",
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	e.rules.Store(next)
+	prog, err := wafscript.CompileRules(rules)
+	if err != nil {
+		return err
+	}
+	e.state.Store(&compiled{prog: prog})
 	return nil
 }
 
@@ -90,40 +97,40 @@ func (e *Engine) Reload(db *sql.DB) error {
 // silently bypassing a matching rule.
 func ValidAction(action string) bool {
 	switch strings.ToUpper(strings.TrimSpace(action)) {
-	case "ALLOW", "BLOCK", "LOG":
+	case "ALLOW", "BLOCK", "LOG", "DROP", "CHALLENGE":
 		return true
 	default:
 		return false
 	}
 }
 
-// ValidateExpression verifies that a rule is a boolean WAF expression.
+// ValidateExpression verifies that a rule is a boolean WAFScript when clause.
 func ValidateExpression(expression string) error {
-	_, err := compileExpression(expression)
-	return err
+	return wafscript.ValidateWhen(expression)
 }
 
-func compileExpression(expression string) (*vm.Program, error) {
-	return expr.Compile(expression, expr.Env(WAFContext{}), expr.AsBool())
-}
-
-// Check evaluates the current precompiled rule set for a request.
+// Check evaluates the current precompiled program for a request.
 func (e *Engine) Check(r *http.Request, debugLogs bool) (bool, string) {
 	return e.CheckWithClientIP(r, "", debugLogs)
 }
 
-// CheckWithClientIP evaluates the current rules with a trusted, resolved
-// client address. Callers behind a reverse proxy should provide the result of
-// their trusted-forwarded-header resolver instead of exposing the proxy's
-// socket address to IP-aware rules.
+// CheckWithClientIP evaluates the current program with a trusted client address.
 func (e *Engine) CheckWithClientIP(r *http.Request, clientIP string, debugLogs bool) (bool, string) {
 	if e == nil || r == nil {
 		return false, ""
 	}
-	decodedQuery, err := url.QueryUnescape(r.URL.RawQuery)
-	if err != nil {
-		log.Warn().Err(err).Msg("Blocked request due to malformed URL encoding")
-		return true, "Block Malformed Encoding"
+	state := e.state.Load()
+	if state == nil || state.prog == nil {
+		return false, ""
+	}
+	// A program compiled from zero rules contains only opHalt, so Eval can
+	// never do more than return ActionNone with Failed=false. Short-circuit
+	// before BindHTTP so an instance without WAF rules pays nothing per
+	// request, which is the common case for deployments that never author
+	// rules. This is behaviourally identical, not a weakening: there is no
+	// rule that could match.
+	if state.prog.RuleCount() == 0 {
+		return false, ""
 	}
 	ip := strings.TrimSpace(clientIP)
 	if ip == "" {
@@ -132,62 +139,77 @@ func (e *Engine) CheckWithClientIP(r *http.Request, clientIP string, debugLogs b
 			ip = r.RemoteAddr
 		}
 	}
-	env := WAFContext{
-		IP:         ip,
-		Host:       normalizedHost(r.Host),
-		Method:     r.Method,
-		Path:       r.URL.Path,
-		Query:      r.URL.Query(),
-		RawQuery:   decodedQuery,
-		Headers:    r.Header,
-		StackClass: fingerprint.FromRequest(r),
-	}
-
-	rules := e.rules.Load()
-	if rules == nil {
-		return false, ""
-	}
-	for _, rule := range rules.items {
-		output, err := expr.Run(rule.program, env)
+	var body []byte
+	if state.prog.Needs()&wafscript.NeedBody != 0 {
+		var err error
+		body, err = readInspectableBody(r)
 		if err != nil {
-			log.Error().Err(err).Str("rule", rule.name).Msg("Error running WAF rule")
-			continue
-		}
-		matched, _ := output.(bool)
-		if debugLogs {
-			log.Debug().Str("rule", rule.name).Bool("matched", matched).Msg("WAF rule evaluation")
-		}
-		if !matched {
-			continue
-		}
-		switch rule.action {
-		case "ALLOW":
-			return false, rule.name
-		case "BLOCK":
-			return true, rule.name
-		case "LOG":
-			log.Info().Str("rule", rule.name).Str("ip", ip).Str("host", env.Host).Msg("WAF rule matched in log-only mode")
+			if debugLogs {
+				log.Debug().Err(err).Msg("WAF body inspection failed closed")
+			}
+			if errors.Is(err, errInspectBodyTooLarge) {
+				return true, ruleBodyTooLarge
+			}
+			return true, ruleBodyReadFailed
 		}
 	}
-	return false, ""
-}
-
-func normalizedHost(hostport string) string {
-	host := strings.TrimSpace(hostport)
-	if parsed, _, err := net.SplitHostPort(host); err == nil {
-		host = parsed
-	} else {
-		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	bound := wafscript.BindHTTP(r, body, ip, state.prog.Needs())
+	res := state.prog.Eval(bound)
+	if debugLogs {
+		log.Debug().Str("rule", res.Rule).Str("action", res.Action.String()).Bool("failed", res.Failed).Msg("WAFScript evaluation")
 	}
-	return strings.ToLower(strings.TrimSuffix(host, "."))
-}
-
-// Check is retained for callers that have not yet adopted a long-lived Engine.
-func Check(db *sql.DB, r *http.Request, debugLogs bool) (bool, string) {
-	engine := NewEngine()
-	if err := engine.Reload(db); err != nil {
-		log.Error().Err(err).Msg("Failed to load WAF rules")
+	switch res.Action {
+	case wafscript.ActionAllow:
+		return false, res.Rule
+	case wafscript.ActionBlock, wafscript.ActionDrop, wafscript.ActionChallenge:
+		return true, res.Rule
+	default:
+		if res.Failed {
+			return true, res.Rule
+		}
 		return false, ""
 	}
-	return engine.Check(r, debugLogs)
+}
+
+// readInspectableBody reads the complete request body only when it fits within
+// the inspection limit. Oversized or unreadable bodies fail closed instead of
+// being silently truncated, and successful reads restore the full body for the
+// upstream proxy (including GetBody for safe retries).
+func readInspectableBody(r *http.Request) ([]byte, error) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
+	}
+	maxBytes := int64(wafscript.MaxInspectBody)
+	if r.ContentLength > maxBytes {
+		_ = r.Body.Close()
+		return nil, errInspectBodyTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	closeErr := r.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errInspectBodyUnread, err)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("%w: %v", errInspectBodyUnread, closeErr)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errInspectBodyTooLarge
+	}
+	bodyCopy := append([]byte(nil), data...)
+	r.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+	}
+	return bodyCopy, nil
+}
+
+func (e *Engine) Stats() []wafscript.RuleStat {
+	if e == nil {
+		return nil
+	}
+	state := e.state.Load()
+	if state == nil || state.prog == nil {
+		return nil
+	}
+	return state.prog.Stats()
 }

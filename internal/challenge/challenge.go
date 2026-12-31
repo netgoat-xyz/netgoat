@@ -5,9 +5,10 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
-	"net/http"
-	"strings"
+	"encoding/binary"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -15,54 +16,50 @@ import (
 type ChallengeType string
 
 const (
-	ChallengeNone ChallengeType = "none"
-	ChallengePoW  ChallengeType = "pow"
+	ChallengeNone        ChallengeType = "none"
+	ChallengeProofOfWork ChallengeType = "pow"
 )
 
 const (
-	challengeIDBytes         = 16
-	challengeIDLength        = 22
-	defaultMaxChallenges     = 4096
-	defaultMaxVerified       = 4096
-	defaultMaxFailedAttempts = 5
-	defaultChallengeTTL      = 2 * time.Minute
-	defaultVerificationTTL   = 15 * time.Minute
-	maxAnswerBytes           = 256
-	maxStoredBindingBytes    = 256
-	maxStoredSubjectBytes    = 128
+	nonceBytes             = 16
+	defaultMaxChallenges   = 4096
+	defaultMaxVerified     = 4096
+	defaultMaxFailures     = 5
+	defaultChallengeTTL    = 90 * time.Second
+	defaultVerificationTTL = 2 * time.Minute
+	defaultBaseDifficulty  = 16
+	defaultMaxDifficulty   = 22
+	defaultMismatchBump    = 2
+	defaultLoadStep        = 128
+	maxBindingBytes        = 4096
+	maxCounterBytes        = 20
 )
 
-// Challenge is a session-bound proof-of-work puzzle. Agents solve the Wire
-// JSON without a DOM; browsers use the same JSON in a small inline worker.
+// Challenge is the complete public proof-of-work wire value. MAC is the
+// HMAC-SHA256 commitment and Counter is submitted separately by the solver.
 type Challenge struct {
-	ID         string
-	Type       ChallengeType
-	Nonce      string
-	Difficulty int
-	Expires    int64
-	MAC        string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
+	Type       ChallengeType `json:"-"`
+	Nonce      string        `json:"nonce"`
+	Difficulty int           `json:"difficulty"`
+	Expires    int64         `json:"expires"`
+	MAC        string        `json:"mac"`
 }
 
-// Wire is the agent-facing PoW document.
-type Wire struct {
-	Nonce      string `json:"nonce"`
-	Difficulty int    `json:"difficulty"`
-	Expires    int64  `json:"expires"`
-	MAC        string `json:"mac"`
-}
-
-func (c *Challenge) Wire() Wire {
-	if c == nil {
-		return Wire{}
-	}
-	return Wire{
-		Nonce:      c.Nonce,
-		Difficulty: c.Difficulty,
-		Expires:    c.Expires,
-		MAC:        c.MAC,
-	}
+// Options bounds the store and calibrates work. Zero values use secure,
+// short-lived defaults. Secret should contain at least 32 random bytes when it
+// is supplied; an ephemeral process secret is generated otherwise.
+type Options struct {
+	Now               func() time.Time
+	Secret            []byte
+	MaxChallenges     int
+	MaxVerified       int
+	MaxFailedAttempts int
+	ChallengeTTL      time.Duration
+	VerificationTTL   time.Duration
+	BaseDifficulty    int
+	MaxDifficulty     int
+	MismatchBump      int
+	LoadStep          int
 }
 
 type bindingKey [sha256.Size]byte
@@ -70,10 +67,6 @@ type bindingKey [sha256.Size]byte
 type challengeEntry struct {
 	challenge      Challenge
 	binding        bindingKey
-	sessionID      string
-	expiresUnix    int64
-	difficulty     int
-	commitment     []byte
 	failedAttempts int
 	order          *list.Element
 }
@@ -84,70 +77,16 @@ type verifiedEntry struct {
 	order     *list.Element
 }
 
-type storeConfig struct {
-	now               func() time.Time
-	secret            []byte
-	botAuth           *BotAuthVerifier
-	maxChallenges     int
-	maxVerified       int
-	maxFailedAttempts int
-	challengeTTL      time.Duration
-	verificationTTL   time.Duration
-	baseDifficulty    int
-	maxDifficulty     int
-	mismatchBump      int
-}
-
-// Option configures a Store.
-type Option func(*storeConfig)
-
-func WithSecret(secret []byte) Option {
-	return func(config *storeConfig) {
-		config.secret = append([]byte(nil), secret...)
-	}
-}
-
-func WithBotAuth(verifier *BotAuthVerifier) Option {
-	return func(config *storeConfig) {
-		config.botAuth = verifier
-	}
-}
-
-func WithNow(now func() time.Time) Option {
-	return func(config *storeConfig) {
-		config.now = now
-	}
-}
-
-func WithTTLs(challengeTTL, verificationTTL time.Duration) Option {
-	return func(config *storeConfig) {
-		config.challengeTTL = challengeTTL
-		config.verificationTTL = verificationTTL
-	}
-}
-
-func WithDifficulty(base, max, mismatchBump int) Option {
-	return func(config *storeConfig) {
-		config.baseDifficulty = base
-		config.maxDifficulty = max
-		config.mismatchBump = mismatchBump
-	}
-}
-
 type Store struct {
 	mu sync.RWMutex
 
-	// The order lists keep the oldest expiration at the front. Inserts and
-	// verification refreshes happen under mu so cleanup stays amortized O(1).
+	secret         [sha256.Size]byte
 	challenges     map[string]*challengeEntry
 	challengeOrder list.List
 	verified       map[bindingKey]*verifiedEntry
 	verifiedOrder  list.List
-	recentIssues   []time.Time
 
 	now               func() time.Time
-	secret            []byte
-	botAuth           *BotAuthVerifier
 	maxChallenges     int
 	maxVerified       int
 	maxFailedAttempts int
@@ -156,127 +95,86 @@ type Store struct {
 	baseDifficulty    int
 	maxDifficulty     int
 	mismatchBump      int
+	loadStep          int
 }
 
-func NewStore(opts ...Option) *Store {
-	config := storeConfig{}
-	for _, opt := range opts {
-		opt(&config)
+func NewStore(options ...Options) *Store {
+	var config Options
+	if len(options) > 0 {
+		config = options[0]
 	}
-	return newStore(config)
-}
-
-func newStore(config storeConfig) *Store {
-	if config.now == nil {
-		config.now = time.Now
+	if config.Now == nil {
+		config.Now = time.Now
 	}
-	if len(config.secret) == 0 {
-		secret, _ := ResolveSecret()
-		config.secret = secret
+	if config.MaxChallenges <= 0 {
+		config.MaxChallenges = defaultMaxChallenges
 	}
-	if config.maxChallenges <= 0 {
-		config.maxChallenges = defaultMaxChallenges
+	if config.MaxVerified <= 0 {
+		config.MaxVerified = defaultMaxVerified
 	}
-	if config.maxVerified <= 0 {
-		config.maxVerified = defaultMaxVerified
+	if config.MaxFailedAttempts <= 0 {
+		config.MaxFailedAttempts = defaultMaxFailures
 	}
-	if config.maxFailedAttempts <= 0 {
-		config.maxFailedAttempts = defaultMaxFailedAttempts
+	if config.ChallengeTTL <= 0 {
+		config.ChallengeTTL = defaultChallengeTTL
 	}
-	if config.challengeTTL <= 0 {
-		config.challengeTTL = defaultChallengeTTL
+	if config.VerificationTTL <= 0 {
+		config.VerificationTTL = defaultVerificationTTL
 	}
-	if config.verificationTTL <= 0 {
-		config.verificationTTL = defaultVerificationTTL
+	if config.BaseDifficulty <= 0 {
+		config.BaseDifficulty = defaultBaseDifficulty
 	}
-	if config.baseDifficulty <= 0 {
-		config.baseDifficulty = defaultBaseDifficulty
+	if config.MaxDifficulty < config.BaseDifficulty {
+		config.MaxDifficulty = defaultMaxDifficulty
+		if config.MaxDifficulty < config.BaseDifficulty {
+			config.MaxDifficulty = config.BaseDifficulty
+		}
 	}
-	if config.maxDifficulty <= 0 {
-		config.maxDifficulty = defaultMaxDifficulty
+	if config.MaxDifficulty > 30 {
+		config.MaxDifficulty = 30
 	}
-	if config.maxDifficulty < config.baseDifficulty {
-		config.maxDifficulty = config.baseDifficulty
+	if config.MismatchBump <= 0 {
+		config.MismatchBump = defaultMismatchBump
 	}
-	if config.mismatchBump <= 0 {
-		config.mismatchBump = defaultMismatchBump
+	if config.LoadStep <= 0 {
+		config.LoadStep = defaultLoadStep
 	}
 
-	return &Store{
+	store := &Store{
 		challenges:        make(map[string]*challengeEntry),
 		verified:          make(map[bindingKey]*verifiedEntry),
-		now:               config.now,
-		secret:            append([]byte(nil), config.secret...),
-		botAuth:           config.botAuth,
-		maxChallenges:     config.maxChallenges,
-		maxVerified:       config.maxVerified,
-		maxFailedAttempts: config.maxFailedAttempts,
-		challengeTTL:      config.challengeTTL,
-		verificationTTL:   config.verificationTTL,
-		baseDifficulty:    config.baseDifficulty,
-		maxDifficulty:     config.maxDifficulty,
-		mismatchBump:      config.mismatchBump,
+		now:               config.Now,
+		maxChallenges:     config.MaxChallenges,
+		maxVerified:       config.MaxVerified,
+		maxFailedAttempts: config.MaxFailedAttempts,
+		challengeTTL:      config.ChallengeTTL,
+		verificationTTL:   config.VerificationTTL,
+		baseDifficulty:    config.BaseDifficulty,
+		maxDifficulty:     config.MaxDifficulty,
+		mismatchBump:      config.MismatchBump,
+		loadStep:          config.LoadStep,
 	}
+	if len(config.Secret) > 0 {
+		store.secret = sha256.Sum256(config.Secret)
+	} else if _, err := rand.Read(store.secret[:]); err != nil {
+		panic("challenge: secure randomness unavailable: " + err.Error())
+	}
+	return store
 }
 
-func GenerateID() string {
-	var b [challengeIDBytes]byte
-	readRandom(b[:])
-	return base64.RawURLEncoding.EncodeToString(b[:])
-}
-
-// SkipRequest is the pinned Web Bot Auth skip lane. Unpinned, unknown, or
-// missing signatures return false and must fail open to PoW with no
-// suspicion bump.
-func (s *Store) SkipRequest(r *http.Request) bool {
-	if s == nil || s.botAuth == nil {
-		return false
-	}
-	return s.botAuth.Skip(r)
-}
-
-// Satisfied reports whether the request has already paid (verified session)
-// or presents a pinned web-bot-auth skip. A successful skip marks a
-// terminated TLS session verified so later checks stay consistent. Skip
-// still returns true when TLS was not terminated: the signature is the proof.
-func (s *Store) Satisfied(r *http.Request, binding SessionBinding) bool {
-	if s == nil {
-		return false
-	}
-	if s.IsVerified(binding) {
-		return true
-	}
-	if !s.SkipRequest(r) {
-		return false
-	}
-	s.MarkVerified(binding)
-	return true
-}
-
-// MarkVerified records that this session paid. It is a no-op when TLS was
-// not terminated here (there is no session to bind).
-func (s *Store) MarkVerified(binding SessionBinding) {
-	if s == nil || !binding.usable() {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	s.cleanupExpiredLocked(now)
-	s.markVerifiedLocked(makeBindingKey(binding.Key()), now)
-}
-
-// Create issues a session-bound PoW puzzle. It returns nil when TLS was not
-// terminated here (pass-through / HTTP-only / Cloudflare in front).
-func (s *Store) Create(binding SessionBinding) *Challenge {
-	if !binding.usable() {
+// Create issues a proof bound to one terminated TLS session. BrowserMismatch
+// is independent of User-Agent category; it only applies when observed stack
+// data contradicts a browser claim.
+func (s *Store) Create(sessionBinding string, browserMismatch bool) *Challenge {
+	if s == nil || sessionBinding == "" || len(sessionBinding) > maxBindingBytes {
 		return nil
 	}
 
-	entry := &challengeEntry{
-		binding:   makeBindingKey(binding.Key()),
-		sessionID: boundedClone(binding.SessionID, maxStoredBindingBytes),
+	var nonce [nonceBytes]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		panic("challenge: secure randomness unavailable: " + err.Error())
 	}
+	nonceString := base64.RawURLEncoding.EncodeToString(nonce[:])
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -285,126 +183,120 @@ func (s *Store) Create(binding SessionBinding) *Challenge {
 	for len(s.challenges) >= s.maxChallenges {
 		s.removeOldestChallengeLocked()
 	}
-
-	difficulty := s.difficulty(binding)
-	expiresAt := now.Add(s.challengeTTL)
-	expiresUnix := expiresAt.Unix()
-	nonce := GenerateID()
 	for {
-		if _, exists := s.challenges[nonce]; !exists {
+		if _, exists := s.challenges[nonceString]; !exists {
 			break
 		}
-		nonce = GenerateID()
+		if _, err := rand.Read(nonce[:]); err != nil {
+			panic("challenge: secure randomness unavailable: " + err.Error())
+		}
+		nonceString = base64.RawURLEncoding.EncodeToString(nonce[:])
 	}
-	commitment := computeCommitment(s.secret, entry.sessionID, nonce, difficulty, expiresUnix)
 
-	entry.challenge = Challenge{
-		ID:         nonce,
-		Type:       ChallengePoW,
-		Nonce:      nonce,
+	difficulty := s.difficultyLocked(browserMismatch)
+	expires := now.Add(s.challengeTTL).Unix()
+	mac := s.commitment(sessionBinding, nonceString, difficulty, expires)
+	challenge := Challenge{
+		Type:       ChallengeProofOfWork,
+		Nonce:      nonceString,
 		Difficulty: difficulty,
-		Expires:    expiresUnix,
-		MAC:        encodeMAC(commitment),
-		CreatedAt:  now,
-		ExpiresAt:  expiresAt,
+		Expires:    expires,
+		MAC:        base64.RawURLEncoding.EncodeToString(mac[:]),
 	}
-	entry.expiresUnix = expiresUnix
-	entry.difficulty = difficulty
-	entry.commitment = commitment
+	entry := &challengeEntry{challenge: challenge, binding: makeBindingKey(sessionBinding)}
 	entry.order = s.challengeOrder.PushBack(entry)
-	s.challenges[nonce] = entry
-	s.noteIssueLocked(now)
-
-	return cloneChallenge(entry.challenge)
+	s.challenges[nonceString] = entry
+	clone := challenge
+	return &clone
 }
 
-func (s *Store) Get(id string) (*Challenge, bool) {
-	if len(id) != challengeIDLength {
-		return nil, false
+func (s *Store) difficultyLocked(browserMismatch bool) int {
+	difficulty := s.baseDifficulty + len(s.challenges)/s.loadStep
+	if browserMismatch {
+		difficulty += s.mismatchBump
 	}
-	s.mu.RLock()
-	now := s.now()
-	entry, ok := s.challenges[id]
-	if ok && now.Before(entry.challenge.ExpiresAt) {
-		challenge := cloneChallenge(entry.challenge)
-		s.mu.RUnlock()
-		return challenge, true
+	if difficulty > s.maxDifficulty {
+		difficulty = s.maxDifficulty
 	}
-	s.mu.RUnlock()
-	if !ok {
-		return nil, false
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cleanupExpiredLocked(now)
-	entry, ok = s.challenges[id]
-	if !ok {
-		return nil, false
-	}
-	return cloneChallenge(entry.challenge), true
+	return difficulty
 }
 
-// Verify checks a PoW solution bound to the caller's session. The nonce is
-// burned on success or after maxFailedAttempts. Binding is never an IP.
-func (s *Store) Verify(binding SessionBinding, nonce, counter string) bool {
-	if !binding.usable() {
+// Verify checks one decimal uint64 counter. The work hash is
+// SHA256(base64url_decode(mac) || uint64_be(counter)). Successful nonces are
+// single-use and mark only this session binding as paid.
+func (s *Store) Verify(nonce, counter, sessionBinding string) bool {
+	if s == nil || len(nonce) != base64.RawURLEncoding.EncodedLen(nonceBytes) || len(counter) == 0 || len(counter) > maxCounterBytes || sessionBinding == "" || len(sessionBinding) > maxBindingBytes {
 		return false
 	}
-	key := makeBindingKey(binding.Key())
+	counterValue, err := strconv.ParseUint(counter, 10, 64)
+	if err != nil {
+		return false
+	}
+	binding := makeBindingKey(sessionBinding)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.cleanupExpiredLocked(now)
-
-	if len(nonce) != challengeIDLength {
-		return false
-	}
 	entry, ok := s.challenges[nonce]
-	if !ok || entry.binding != key {
+	if !ok || entry.binding != binding || now.Unix() >= entry.challenge.Expires {
 		return false
 	}
-	if now.Unix() >= entry.expiresUnix {
-		s.removeChallengeLocked(entry)
-		return false
-	}
-	if len(counter) > maxAnswerBytes {
+	expectedMAC := s.commitment(sessionBinding, entry.challenge.Nonce, entry.challenge.Difficulty, entry.challenge.Expires)
+	providedMAC, err := base64.RawURLEncoding.DecodeString(entry.challenge.MAC)
+	if err != nil || len(providedMAC) != sha256.Size || subtle.ConstantTimeCompare(providedMAC, expectedMAC[:]) != 1 {
 		s.recordFailureLocked(entry)
 		return false
 	}
-	parsed, ok := parseCounter(counter)
-	if !ok {
-		s.recordFailureLocked(entry)
-		return false
-	}
-
-	// Recompute the commitment with the stored expires_unix. A truncated
-	// HMAC that omitted expiry cannot match, which is the Altcha replay hole.
-	recomputed := computeCommitment(s.secret, entry.sessionID, entry.challenge.Nonce, entry.difficulty, entry.expiresUnix)
-	if !hmac.Equal(recomputed, entry.commitment) {
-		s.removeChallengeLocked(entry)
-		return false
-	}
-	digest := powDigest(recomputed, parsed)
-	if leadingZeroBits(digest) < entry.difficulty {
+	if !validWork(expectedMAC[:], counterValue, entry.challenge.Difficulty) {
 		s.recordFailureLocked(entry)
 		return false
 	}
 
 	s.removeChallengeLocked(entry)
-	s.markVerifiedLocked(key, now)
+	s.markVerifiedLocked(binding, now)
 	return true
 }
 
-func (s *Store) IsVerified(binding SessionBinding) bool {
-	if !binding.usable() {
+func validWork(commitment []byte, counter uint64, difficulty int) bool {
+	if len(commitment) != sha256.Size || difficulty < 0 || difficulty > sha256.Size*8 {
 		return false
 	}
-	key := makeBindingKey(binding.Key())
+	var input [sha256.Size + 8]byte
+	copy(input[:sha256.Size], commitment)
+	binary.BigEndian.PutUint64(input[sha256.Size:], counter)
+	sum := sha256.Sum256(input[:])
+	wholeBytes := difficulty / 8
+	for index := 0; index < wholeBytes; index++ {
+		if sum[index] != 0 {
+			return false
+		}
+	}
+	remaining := difficulty % 8
+	return remaining == 0 || sum[wholeBytes]>>(8-remaining) == 0
+}
+
+func (s *Store) commitment(sessionBinding, nonce string, difficulty int, expires int64) [sha256.Size]byte {
+	mac := hmac.New(sha256.New, s.secret[:])
+	_, _ = mac.Write([]byte(sessionBinding))
+	_, _ = mac.Write([]byte(nonce))
+	_, _ = mac.Write([]byte{byte(difficulty)})
+	var encodedExpiry [8]byte
+	binary.BigEndian.PutUint64(encodedExpiry[:], uint64(expires))
+	_, _ = mac.Write(encodedExpiry[:])
+	var commitment [sha256.Size]byte
+	copy(commitment[:], mac.Sum(nil))
+	return commitment
+}
+
+func (s *Store) IsVerified(sessionBinding string) bool {
+	if s == nil || sessionBinding == "" || len(sessionBinding) > maxBindingBytes {
+		return false
+	}
+	binding := makeBindingKey(sessionBinding)
 	s.mu.RLock()
 	now := s.now()
-	entry, ok := s.verified[key]
+	entry, ok := s.verified[binding]
 	if ok && now.Before(entry.expiresAt) {
 		s.mu.RUnlock()
 		return true
@@ -417,8 +309,7 @@ func (s *Store) IsVerified(binding SessionBinding) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupExpiredLocked(now)
-
-	entry, ok = s.verified[key]
+	entry, ok = s.verified[binding]
 	return ok && now.Before(entry.expiresAt)
 }
 
@@ -436,7 +327,6 @@ func (s *Store) markVerifiedLocked(binding bindingKey, now time.Time) {
 		s.verifiedOrder.MoveToBack(entry.order)
 		return
 	}
-
 	for len(s.verified) >= s.maxVerified {
 		s.removeOldestVerifiedLocked()
 	}
@@ -452,12 +342,11 @@ func (s *Store) cleanupExpiredLocked(now time.Time) {
 			break
 		}
 		entry := oldest.Value.(*challengeEntry)
-		if now.Before(entry.challenge.ExpiresAt) && now.Unix() < entry.expiresUnix {
+		if now.Unix() < entry.challenge.Expires {
 			break
 		}
 		s.removeChallengeLocked(entry)
 	}
-
 	for {
 		oldest := s.verifiedOrder.Front()
 		if oldest == nil {
@@ -478,11 +367,11 @@ func (s *Store) removeOldestChallengeLocked() {
 }
 
 func (s *Store) removeChallengeLocked(entry *challengeEntry) {
-	current, ok := s.challenges[entry.challenge.ID]
+	current, ok := s.challenges[entry.challenge.Nonce]
 	if !ok || current != entry {
 		return
 	}
-	delete(s.challenges, entry.challenge.ID)
+	delete(s.challenges, entry.challenge.Nonce)
 	if entry.order != nil {
 		s.challengeOrder.Remove(entry.order)
 		entry.order = nil
@@ -507,24 +396,4 @@ func (s *Store) removeVerifiedLocked(entry *verifiedEntry) {
 	}
 }
 
-func makeBindingKey(binding string) bindingKey {
-	return sha256.Sum256([]byte(binding))
-}
-
-func cloneChallenge(challenge Challenge) *Challenge {
-	clone := challenge
-	return &clone
-}
-
-func boundedClone(value string, limit int) string {
-	if len(value) > limit {
-		value = value[:limit]
-	}
-	return strings.Clone(value)
-}
-
-func readRandom(buffer []byte) {
-	if _, err := rand.Read(buffer); err != nil {
-		panic("challenge: secure randomness unavailable: " + err.Error())
-	}
-}
+func makeBindingKey(binding string) bindingKey { return sha256.Sum256([]byte(binding)) }

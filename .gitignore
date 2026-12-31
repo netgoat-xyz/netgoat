@@ -61,4 +61,5 @@ database/.telemetry-id
 
 # Compiled binaries
 agent
+netgoat-agent
 main

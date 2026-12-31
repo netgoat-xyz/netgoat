@@ -28,8 +28,8 @@ if [[ -d ai ]]; then
   find ai -maxdepth 1 -type f -name '*.py' -exec cp {} "${stage}/ai/" \;
 fi
 
-if [[ -f quickstart-overlay.sh ]]; then
-  cp quickstart-overlay.sh "${stage}/"
+if [[ -f scripts/quickstart-overlay.sh ]]; then
+  cp scripts/quickstart-overlay.sh "${stage}/"
 fi
 
 if [[ "${target}" == windows-* ]]; then

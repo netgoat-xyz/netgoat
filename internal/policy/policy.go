@@ -4,6 +4,7 @@ package policy
 
 import (
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -19,12 +20,52 @@ const (
 	KeyGlobal KeyMode = "global"
 )
 
+const maxAccessCIDRs = 64
+
+// AccessMode is the IP filter applied after a route is selected.
+type AccessMode string
+
+const (
+	AccessOff       AccessMode = "off"
+	AccessAllowlist AccessMode = "allowlist"
+	AccessBlocklist AccessMode = "blocklist"
+)
+
+// IdentityMode decides which authenticated identities may use a route.
+//
+// The empty value is the safe default: a route that has an owner is restricted
+// to that owner, and a route without an owner is unrestricted (administrator
+// routes keep serving the public). Publishers that want a different answer
+// must say so explicitly.
+type IdentityMode string
+
+const (
+	// IdentityInherit applies the default rule described above.
+	IdentityInherit IdentityMode = ""
+	// IdentityOwner restricts a per-user domain to the accounts that own it.
+	IdentityOwner IdentityMode = "owner"
+	// IdentityAuthenticated admits any successfully authenticated identity.
+	IdentityAuthenticated IdentityMode = "authenticated"
+	// IdentityPublic admits every client regardless of identity.
+	IdentityPublic IdentityMode = "public"
+)
+
+// AccessOverride is a resolved, per-route IP filter and identity scope.
+// Control planes must resolve subdomain inheritance before publishing; the
+// agent never inherits from a parent hostname at request time.
+type AccessOverride struct {
+	Mode     AccessMode   `json:"mode,omitempty" yaml:"mode,omitempty"`
+	CIDRs    []string     `json:"cidrs,omitempty" yaml:"cidrs,omitempty"`
+	Identity IdentityMode `json:"identity,omitempty" yaml:"identity,omitempty"`
+}
+
 // RoutePolicy contains optional overrides. A nil section inherits the process
 // default. Individual nil fields inherit the corresponding default, while an
 // explicit enabled: false disables that feature for the route.
 type RoutePolicy struct {
 	Cache     *CacheOverride     `json:"cache,omitempty" yaml:"cache,omitempty"`
 	Bandwidth *BandwidthOverride `json:"bandwidth,omitempty" yaml:"bandwidth,omitempty"`
+	Access    *AccessOverride    `json:"access,omitempty" yaml:"access,omitempty"`
 }
 
 // Clone returns an independent copy that is safe to retain in immutable route
@@ -46,6 +87,11 @@ func (p RoutePolicy) Clone() RoutePolicy {
 		value.BurstBytes = cloneInt(p.Bandwidth.BurstBytes)
 		value.Key = cloneKey(p.Bandwidth.Key)
 		clone.Bandwidth = &value
+	}
+	if p.Access != nil {
+		value := *p.Access
+		value.CIDRs = append([]string(nil), p.Access.CIDRs...)
+		clone.Access = &value
 	}
 	return clone
 }
@@ -172,7 +218,106 @@ func (p RoutePolicy) Validate() error {
 	if _, err := ResolveBandwidth(DefaultBandwidthSettings(), p.Bandwidth); err != nil {
 		return fmt.Errorf("bandwidth policy: %w", err)
 	}
+	if err := p.Access.Validate(); err != nil {
+		return fmt.Errorf("access policy: %w", err)
+	}
 	return nil
+}
+
+// Validate checks a published access filter. A nil override means the route
+// allows every client address.
+func (access *AccessOverride) Validate() error {
+	if access == nil {
+		return nil
+	}
+	mode := AccessMode(strings.ToLower(strings.TrimSpace(string(access.Mode))))
+	switch mode {
+	case "", AccessOff, AccessAllowlist, AccessBlocklist:
+	default:
+		return fmt.Errorf("mode must be off, allowlist, or blocklist")
+	}
+	switch IdentityMode(strings.ToLower(strings.TrimSpace(string(access.Identity)))) {
+	case IdentityInherit, IdentityOwner, IdentityAuthenticated, IdentityPublic:
+	default:
+		return fmt.Errorf("identity must be owner, authenticated, or public")
+	}
+	if len(access.CIDRs) > maxAccessCIDRs {
+		return fmt.Errorf("cidrs cannot include more than %d entries", maxAccessCIDRs)
+	}
+	for _, value := range access.CIDRs {
+		if _, err := ParseAccessCIDR(value); err != nil {
+			return err
+		}
+	}
+	if (mode == AccessAllowlist || mode == AccessBlocklist) && len(access.CIDRs) == 0 {
+		return fmt.Errorf("%s requires at least one IP or CIDR", mode)
+	}
+	return nil
+}
+
+// AllowsIP reports whether clientIP may use this route. Invalid client
+// addresses fail closed when a filter is enabled.
+func (p RoutePolicy) AllowsIP(clientIP string) error {
+	return p.Access.AllowsIP(clientIP)
+}
+
+// AllowsIP reports whether clientIP matches the published filter.
+func (access *AccessOverride) AllowsIP(clientIP string) error {
+	if access == nil {
+		return nil
+	}
+	mode := AccessMode(strings.ToLower(strings.TrimSpace(string(access.Mode))))
+	if mode == "" || mode == AccessOff {
+		return nil
+	}
+	if err := access.Validate(); err != nil {
+		return err
+	}
+	ip := net.ParseIP(strings.TrimSpace(clientIP))
+	if ip == nil {
+		return fmt.Errorf("client address is not a valid IP")
+	}
+	matched := false
+	for _, value := range access.CIDRs {
+		network, err := ParseAccessCIDR(value)
+		if err != nil {
+			return err
+		}
+		if network.Contains(ip) {
+			matched = true
+			break
+		}
+	}
+	switch mode {
+	case AccessAllowlist:
+		if !matched {
+			return fmt.Errorf("address is not on the allowlist")
+		}
+	case AccessBlocklist:
+		if matched {
+			return fmt.Errorf("address is on the blocklist")
+		}
+	}
+	return nil
+}
+
+// ParseAccessCIDR accepts a dotted IP or CIDR and returns the matching network.
+func ParseAccessCIDR(value string) (*net.IPNet, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil, fmt.Errorf("access CIDR cannot be empty")
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		if ipv4 := ip.To4(); ipv4 != nil {
+			return &net.IPNet{IP: ipv4, Mask: net.CIDRMask(32, 32)}, nil
+		}
+		return &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}, nil
+	}
+	_, network, err := net.ParseCIDR(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid access CIDR %q", trimmed)
+	}
+	return network, nil
 }
 
 func normalizeCache(settings CacheSettings) CacheSettings {

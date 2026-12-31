@@ -616,7 +616,7 @@ def render_demo_html(state: DemoState) -> str:
             <input id="ruleName" value="Block Demo Header">
           </label>
           <label>Expression
-            <textarea id="ruleExpression">Headers["X-Demo-Block"][0] == "1"</textarea>
+            <textarea id="ruleExpression">header["X-Demo-Block"].raw == "1"</textarea>
           </label>
           <div class="row">
             <label style="flex: 1">Priority

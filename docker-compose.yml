@@ -1,8 +1,13 @@
-# Optional development MongoDB for the companion stream-server. NetGoat's Go
-# agent itself stores runtime state in SQLite and does not require this service.
+# Optional MongoDB for local agent/stream-server development.
+# For the full NetGoat stack, use the workspace root instead:
+#
+#   cp .env.example .env
+#   docker compose up --build
+#
+# See ../../DOCKER.md
 services:
   mongodb:
-    image: mongo:8.0
+    image: mongo:9.0.9
     restart: unless-stopped
     ports:
       - "127.0.0.1:27017:27017"

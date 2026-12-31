@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +29,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"netgoat.xyz/agent/internal/abuse"
 	"netgoat.xyz/agent/internal/anomaly"
 	"netgoat.xyz/agent/internal/auth"
 	"netgoat.xyz/agent/internal/balancer"
@@ -50,6 +54,7 @@ import (
 	"netgoat.xyz/agent/internal/tlsmanager"
 	"netgoat.xyz/agent/internal/traffic"
 	"netgoat.xyz/agent/internal/waf"
+	"netgoat.xyz/wafscript"
 )
 
 var (
@@ -67,25 +72,38 @@ func main() {
 		log.Warn().Msg("DiamondKey not set in environment")
 	}
 
-	cfg, err := loadRequiredConfig("config.yml")
+	cfg, err := config.Load("config.yml")
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to load startup configuration")
+		log.Warn().Err(err).Msg("Could not read config.yml, using defaults")
+		cfg = &config.Config{}
 	}
-	log.Info().Bool("debug_logs", cfg.DebugLogs).Bool("honeypot", cfg.Honeypot).Bool("auth_enabled", cfg.Auth.Enabled).Msg("Loaded configuration")
+	applyLogLevel(cfg, "agent")
+	if err := abuse.ValidateAllowlist(cfg.AbuseDetection.Allowlist); err != nil {
+		log.Fatal().Err(err).Msg("Invalid abuse detection allowlist")
+	}
+	if err == nil {
+		log.Info().Bool("debug_logs", cfg.DebugLogs).Bool("honeypot", cfg.Honeypot).Bool("auth_enabled", cfg.Auth.Enabled).Msg("Loaded configuration")
+	}
 	clientAddressResolver, err = clientip.New(cfg.TrustedProxies)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Invalid trusted proxy configuration")
 	}
+	if err := auth.ConfigureCookieSecure(cfg.Auth.CookieSecure); err != nil {
+		log.Fatal().Err(err).Msg("Invalid authentication cookie configuration")
+	}
+	if _, err := newMetricsAccessControl(cfg); err != nil {
+		log.Fatal().Err(err).Msg("Invalid metrics access configuration")
+	}
 
 	dbPath := cfg.DatabasePath()
 	standbyPath := cfg.DatabaseStandbyPath()
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
 		log.Fatal().Err(err).Msg("Failed to create database directory")
 	}
 	// Keep the historical snapshot location stable so custom database.path values
 	// do not orphan an existing ./database/config-snapshot.json.
 	const snapshotPath = "./database/config-snapshot.json"
-	if err := os.MkdirAll(filepath.Dir(snapshotPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(snapshotPath), 0700); err != nil {
 		log.Fatal().Err(err).Msg("Failed to create config snapshot directory")
 	}
 
@@ -184,7 +202,9 @@ func main() {
 		apiURL = cfg.API.URL
 	}
 
-	if apiURL != "" {
+	if !cfg.CAS.Enabled {
+		log.Info().Msg("CAS disabled; skipping control-plane stream and telemetry delivery")
+	} else if apiURL != "" {
 		apiKey := resolveAPIKey(cfg)
 		if apiKey == "" {
 			log.Warn().Msg("API_STREAM_URL set but no API_STREAM_KEY/API_KEY provided; external updates will likely be unauthorized")
@@ -196,6 +216,7 @@ func main() {
 			log.Info().Msg("Applied startup agent config from stream-server")
 		}
 		go connectToAPIStream(streamMgr, apiURL, apiKey, streamSettingsFromConfig(cfg))
+		go reportWAFStats(wafEngine, apiURL, apiKey, streamSettingsFromConfig(cfg).pollInterval)
 	} else {
 		log.Info().Msg("No API_STREAM_URL configured, running in offline mode with local configuration")
 	}
@@ -235,6 +256,7 @@ func main() {
 	// are live runtime settings. This avoids unsafe ServeMux mutations after
 	// the server has started.
 	metricsRecorder := metrics.NewRecorder()
+	loginGuard := auth.NewLoginGuard()
 	go applyConfigUpdates(db, streamMgr, healthWorker, healthChecksEnabled, localSnap, wafEngine, routeResolver, tlsManager, dynamicRuntime, cfg, trafficRuntime)
 
 	var detector *anomaly.LocalDetector
@@ -264,33 +286,38 @@ func main() {
 	if cfg.KodaWaf.Enabled {
 		modelPath := ifEmpty(cfg.KodaWaf.ModelPath, "ai/smart_waf_model.pkl")
 		scalerPath := ifEmpty(cfg.KodaWaf.ScalerPath, "ai/model_features.pkl")
-		modeldl.EnsureDownloaded([]modeldl.ModelFile{
+		artifactsErr := modeldl.EnsureDownloaded([]modeldl.ModelFile{
 			{
 				URL:      "https://huggingface.co/netgoat-ai/koda-waf/resolve/main/smart_waf_model.pkl",
 				DestPath: modelPath,
 				Label:    "koda-waf model",
+				SHA256:   cfg.KodaWaf.ModelSHA256,
 			},
 			{
 				URL:      "https://huggingface.co/netgoat-ai/koda-waf/resolve/main/model_features.pkl",
 				DestPath: scalerPath,
 				Label:    "koda-waf features",
+				SHA256:   cfg.KodaWaf.ScalerSHA256,
 			},
 		})
-
-		var err error
-		kodaWafDetector, err = koda_waf.NewDetector(koda_waf.Settings{
-			Enabled:      cfg.KodaWaf.Enabled,
-			Threshold:    ifZero(cfg.KodaWaf.Threshold, 0.7),
-			ModelPath:    modelPath,
-			ScalerPath:   scalerPath,
-			PythonScript: ifEmpty(cfg.KodaWaf.PythonScript, "ai/koda_waf_server.py"),
-		})
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to initialize Koda-Waf detector")
-			kodaWafDetector = nil
+		if artifactsErr != nil {
+			log.Error().Err(artifactsErr).Msg("Refusing to load unverified Koda-Waf artifacts")
 		} else {
-			defer kodaWafDetector.Close()
-			log.Info().Bool("enabled", true).Str("model", modelPath).Float64("threshold", ifZero(cfg.KodaWaf.Threshold, 0.7)).Msg("Koda-Waf detection configured")
+			var err error
+			kodaWafDetector, err = koda_waf.NewDetector(koda_waf.Settings{
+				Enabled:      cfg.KodaWaf.Enabled,
+				Threshold:    ifZero(cfg.KodaWaf.Threshold, 0.7),
+				ModelPath:    modelPath,
+				ScalerPath:   scalerPath,
+				PythonScript: ifEmpty(cfg.KodaWaf.PythonScript, "ai/koda_waf_server.py"),
+			})
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to initialize Koda-Waf detector")
+				kodaWafDetector = nil
+			} else {
+				defer kodaWafDetector.Close()
+				log.Info().Bool("enabled", true).Str("model", modelPath).Float64("threshold", ifZero(cfg.KodaWaf.Threshold, 0.7)).Msg("Koda-Waf detection configured")
+			}
 		}
 	}
 
@@ -298,56 +325,69 @@ func main() {
 	if cfg.Koda2.Enabled {
 		modelPath := ifEmpty(cfg.Koda2.ModelPath, "ai/koda2.keras")
 		scalerPath := ifEmpty(cfg.Koda2.ScalerPath, "ai/koda2_scaler.pkl")
-		modeldl.EnsureDownloaded([]modeldl.ModelFile{
+		artifactsErr := modeldl.EnsureDownloaded([]modeldl.ModelFile{
 			{
 				URL:      "https://huggingface.co/netgoat-ai/koda-2/resolve/main/model.keras",
 				DestPath: modelPath,
 				Label:    "koda-2 model",
+				SHA256:   cfg.Koda2.ModelSHA256,
 			},
 			{
 				URL:      "https://huggingface.co/netgoat-ai/koda-2/resolve/main/scaler.pkl",
 				DestPath: scalerPath,
 				Label:    "koda-2 scaler",
+				SHA256:   cfg.Koda2.ScalerSHA256,
 			},
 		})
-
-		var err error
-		koda2Detector, err = koda2.NewDetector(koda2.Settings{
-			Enabled:      cfg.Koda2.Enabled,
-			Threshold:    ifZero(cfg.Koda2.Threshold, 0.7),
-			ModelPath:    modelPath,
-			ScalerPath:   scalerPath,
-			PythonScript: ifEmpty(cfg.Koda2.PythonScript, "ai/koda2_server.py"),
-		})
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to initialize Koda-2 detector")
-			koda2Detector = nil
+		if artifactsErr != nil {
+			log.Error().Err(artifactsErr).Msg("Refusing to load unverified Koda-2 artifacts")
 		} else {
-			defer koda2Detector.Close()
-			log.Info().Bool("enabled", true).Str("model", modelPath).Float64("threshold", ifZero(cfg.Koda2.Threshold, 0.7)).Msg("Koda-2 detection configured")
+			var err error
+			koda2Detector, err = koda2.NewDetector(koda2.Settings{
+				Enabled:      cfg.Koda2.Enabled,
+				Threshold:    ifZero(cfg.Koda2.Threshold, 0.7),
+				ModelPath:    modelPath,
+				ScalerPath:   scalerPath,
+				PythonScript: ifEmpty(cfg.Koda2.PythonScript, "ai/koda2_server.py"),
+			})
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to initialize Koda-2 detector")
+				koda2Detector = nil
+			} else {
+				defer koda2Detector.Close()
+				log.Info().Bool("enabled", true).Str("model", modelPath).Float64("threshold", ifZero(cfg.Koda2.Threshold, 0.7)).Msg("Koda-2 detection configured")
+			}
 		}
 	}
 
-	secret, ephemeralSecret := challenge.ResolveSecret()
-	if ephemeralSecret {
-		log.Warn().Msg("NETGOAT_CHALLENGE_SECRET and DiamondKey are unset; PoW HMAC key is ephemeral and the verified set is per-process")
+	powSecret, err := proofOfWorkSecret()
+	if err != nil {
+		log.Fatal().Err(err).Msg("Invalid NETGOAT_POW_SECRET")
 	}
-	botAuth, err := challenge.NewBotAuthVerifier(challenge.BotAuthConfig{
-		Enabled:           cfg.BotAuth.Enabled,
-		PinnedDirectories: cfg.BotAuth.PinnedDirectories,
-		CacheTTL:          time.Duration(ifZeroInt(cfg.BotAuth.JWKSCacheSeconds, 300)) * time.Second,
+	challengeStore := challenge.NewStore(challenge.Options{
+		Secret:          powSecret,
+		BaseDifficulty:  cfg.Challenge.BaseDifficulty,
+		MaxDifficulty:   cfg.Challenge.MaxDifficulty,
+		MismatchBump:    cfg.Challenge.MismatchBump,
+		LoadStep:        cfg.Challenge.LoadStep,
+		ChallengeTTL:    time.Duration(cfg.Challenge.TTLSeconds) * time.Second,
+		VerificationTTL: time.Duration(cfg.Challenge.VerifiedTTLSeconds) * time.Second,
+	})
+	webBotAuth, err := challenge.NewWebBotAuthVerifier(challenge.WebBotAuthConfig{
+		PinnedDirectories:    cfg.Challenge.WebBotAuth.PinnedDirectories,
+		CacheTTL:             time.Duration(cfg.Challenge.WebBotAuth.JWKSCacheSeconds) * time.Second,
+		ClockSkew:            time.Duration(cfg.Challenge.WebBotAuth.ClockSkewSeconds) * time.Second,
+		MaxSignatureLifetime: time.Duration(cfg.Challenge.WebBotAuth.MaxSignatureLifetimeSeconds) * time.Second,
 	})
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to configure Web Bot Auth skip lane")
+		log.Fatal().Err(err).Msg("Invalid Web Bot Auth configuration")
 	}
-	challengeStore := challenge.NewStore(
-		challenge.WithSecret(secret),
-		challenge.WithBotAuth(botAuth),
-	)
-	log.Info().Bool("bot_auth", cfg.BotAuth.Enabled).Int("pinned_directories", len(cfg.BotAuth.PinnedDirectories)).Msg("Challenge system initialized")
+	proxiedByCloudflare := cfg.Cloudflare.Access.Enabled
+	challengeSystem := &challengeRuntime{store: challengeStore, webBotAuth: webBotAuth, behindCloudflare: proxiedByCloudflare}
+	log.Info().Int("pinned_web_bot_auth_directories", len(cfg.Challenge.WebBotAuth.PinnedDirectories)).Msg("Session proof-of-work initialized")
 
 	telemetryClient := telemetry.NewClient(telemetry.Config{
-		Enabled:   cfg.Telemetry.Enabled,
+		Enabled:   cfg.Telemetry.Enabled && cfg.CAS.Enabled,
 		Endpoint:  cfg.Telemetry.Endpoint,
 		IngestKey: cfg.Telemetry.IngestKey,
 		DataDir:   "./database",
@@ -382,97 +422,95 @@ func main() {
 	telemetryClient.Start()
 	defer telemetryClient.Stop()
 
-	http.HandleFunc("/__netgoat/verify", func(w http.ResponseWriter, r *http.Request) {
+	// The public listener serves a dedicated mux rather than
+	// http.DefaultServeMux: importing net/http/pprof (a routine debugging
+	// step) registers /debug/pprof/* on the default mux, which would then
+	// publish goroutine stacks, heap profiles, and cmdline to the Internet.
+	publicMux := http.NewServeMux()
+	publicMux.HandleFunc("/__netgoat/verify", func(w http.ResponseWriter, r *http.Request) {
+		primeClientIP(r)
 		if r.Method != "POST" {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		nonce, counter, jsonRequest := challenge.ReadSolution(r)
-		binding := challenge.BindingFromRequest(r)
-		if cfg.Auth.Enabled {
-			if result := auth.Check(r, db); result.Authenticated {
-				binding.Subject = zeroTrustSubject(result)
+		ip := getClientIP(r)
+		runtime := trafficRuntime.Load()
+		// Verification is cheap for the server, so keep it behind the same
+		// traffic limiter to prevent an HMAC/hash amplification endpoint.
+		if runtime.rateLimiter != nil &&
+			!runtime.rateLimiter.Allow(rateLimitKey(r, runtime.rateLimitKey)+"|challenge-verify") {
+			recordBlocked(metricsRecorder, "challenge-verify-rate-limit")
+			recordAbuseSignal(runtime.abuseDetector, ip, abuse.SignalRateLimit)
+			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxChallengeVerifyBodyBytes)
+		var submission struct {
+			Nonce   string `json:"nonce"`
+			Counter string `json:"counter"`
+		}
+		if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+			decoder := json.NewDecoder(r.Body)
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&submission); err != nil {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
 			}
+			var trailing any
+			if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+		} else {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+			submission.Nonce = r.FormValue("nonce")
+			submission.Counter = r.FormValue("counter")
 		}
 
-		verified := challengeStore.Verify(binding, nonce, counter)
+		binding, terminated := challengeSystem.sessionBinding(r, nil)
+		if cfg.Auth.Enabled {
+			if result := checkRequestAuth(r, db); result.Authenticated {
+				binding, terminated = challengeSystem.sessionBinding(r, result)
+			}
+		}
+		verified := terminated && challengeStore.Verify(submission.Nonce, submission.Counter, binding)
 		if verified {
-			log.Info().Str("challenge_id", nonce).Msg("Challenge verified successfully")
-			if jsonRequest || challenge.WantsJSON(r) {
+			log.Info().Str("ip", ip).Str("nonce", submission.Nonce).Msg("Session proof-of-work verified successfully")
+			if strings.Contains(r.Header.Get("Accept"), "application/json") {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
+				w.Header().Set("Cache-Control", "no-store")
 				_, _ = w.Write([]byte(`{"verified":true}`))
 				return
 			}
 			redirectTo := safeLocalRedirect(r.Header.Get("Referer"), r.Host)
 			http.Redirect(w, r, redirectTo, http.StatusFound)
-			return
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+			log.Warn().Str("ip", ip).Str("nonce", submission.Nonce).Msg("Session proof-of-work verification failed")
+			recordAbuseSignal(runtime.abuseDetector, ip, abuse.SignalChallengeFailure)
+			http.Error(w, "Verification failed. Please try again.", http.StatusForbidden)
 		}
-		log.Warn().Str("challenge_id", nonce).Msg("Challenge verification failed")
-		if jsonRequest || challenge.WantsJSON(r) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"verified":false}`))
-			return
-		}
-		http.Error(w, "Verification failed. Please try again.", http.StatusForbidden)
 	})
 
-	http.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		runtime := trafficRuntime.Load()
-		if runtime.metricsOn {
-			started := time.Now()
-			metricWriter := metrics.WrapResponseWriter(w)
-			w = metricWriter
-			metricsRecorder.RecordRequest()
-			defer func() {
-				metricsRecorder.RecordResponse(metricWriter.Status(), metricWriter.BytesWritten(), time.Since(started))
-			}()
-		}
-		if runtime.rateLimiter != nil && !runtime.rateLimiter.Allow(rateLimitKey(r, runtime.rateLimitKey)+"|login") {
-			recordBlocked(metricsRecorder, "login-rate-limit")
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-			return
-		}
-		if runtime.requestQueue != nil {
-			release, err := runtime.requestQueue.Acquire(r.Context())
-			if err != nil {
-				status := http.StatusServiceUnavailable
-				if errors.Is(err, traffic.ErrQueueFull) {
-					status = http.StatusTooManyRequests
-				}
-				http.Error(w, http.StatusText(status), status)
-				return
-			}
-			defer release()
-		}
-		auth.HandleLogin(w, r, db)
+	publicMux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		primeClientIP(r)
+		handleLoginRequest(w, r, db, loginGuard, metricsRecorder, trafficRuntime.Load(), getClientIP(r))
 	})
+	publicMux.HandleFunc("/logout", newLogoutHandler(db))
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	publicMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		runtime := trafficRuntime.Load()
-		if runtime.metricsOn {
-			if r.URL.Path == runtime.metricsPath {
-				metricsRecorder.ServeJSON(w, r)
-				return
-			}
-			if r.URL.Path == runtime.metricsPath+".prom" {
-				metricsRecorder.ServePrometheus(w, r)
-				return
-			}
-		}
 		startTime := time.Now()
-		if runtime.metricsOn {
-			metricsRecorder.RecordRequest()
-			metricWriter := metrics.WrapResponseWriter(w)
-			w = metricWriter
-			defer func() {
-				metricsRecorder.RecordResponse(metricWriter.Status(), metricWriter.BytesWritten(), time.Since(startTime))
-			}()
-		}
+		// Resolve the client address once; every later call is memoised.
+		// The outer middleware has already resolved it for accounting and
+		// abuse checks; this keeps direct handler use safe too.
+		primeClientIP(r)
 
 		analysisInfo := &debugoverlay.AnalysisInfo{
-			RequestID:        fmt.Sprintf("%d", time.Now().UnixNano()),
+			RequestID:        fmt.Sprintf("%d", startTime.UnixNano()),
 			Timestamp:        startTime,
 			ClientIP:         getClientIP(r),
 			Host:             r.Host,
@@ -487,30 +525,45 @@ func main() {
 			Koda2Threshold:   ifZero(cfg.Koda2.Threshold, 0.7),
 		}
 
+		// identity is the authenticated principal for this request. It stays nil
+		// when local authentication is disabled, which is why ownership-scoped
+		// routes must fail closed without it.
+		var identity *auth.AuthResult
 		if cfg.Auth.Enabled {
-			authResult := auth.Check(r, db)
+			authResult := checkRequestAuth(r, db)
+			identity = authResult
 			if !authResult.Authenticated {
+				if usesBasicAuthHeader(r) {
+					recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalAuthFailure)
+				}
 				if strings.Contains(r.Header.Get("Accept"), "application/json") {
-					writeError(w, pages, challengeStore, r, http.StatusUnauthorized, "Unauthorized")
+					writeError(w, pages, challengeSystem, r, http.StatusUnauthorized, "Unauthorized")
 				} else {
 					http.Redirect(w, r, "/login", http.StatusFound)
 				}
 				return
 			}
-			challengeBinding := challenge.BindingFromRequest(r)
-			challengeBinding.Subject = zeroTrustSubject(authResult)
-			if zeroTrustChallengeNeeded(challengeStore, r, authResult, database.IsZeroTrustEnabled(db), challengeBinding) {
+			challengeSatisfied := false
+			challengeBinding, terminated := challengeSystem.sessionBinding(r, authResult)
+			if terminated {
+				challengeSatisfied = challengeStore.IsVerified(challengeBinding)
+			}
+			if auth.RequireZeroTrustChallenge(authResult, database.IsZeroTrustEnabled(db), false) && !challengeSatisfied {
+				challengeSatisfied = webBotAuth.VerifyRequest(r.Context(), r)
+			}
+			if auth.RequireZeroTrustChallenge(authResult, database.IsZeroTrustEnabled(db), challengeSatisfied) {
 				analysisInfo.RequestAllowed = false
 				analysisInfo.BlockReason = "zero-trust verification required"
 				recordBlocked(metricsRecorder, "zero-trust")
-				log.Info().Str("user", authResult.Username).Msg("Zero-trust challenge required")
-				writeZeroTrustChallenge(w, challengeStore, r, challengeBinding)
+				log.Info().Str("user", authResult.Username).Str("ip", getClientIP(r)).Msg("Zero-trust challenge required")
+				writeZeroTrustChallenge(w, challengeSystem, r, challengeBinding, terminated)
 				return
 			}
 		}
 
 		if cfg.Honeypot {
 			if honeypot.Check(w, r) {
+				recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalHoneypot)
 				log.Warn().Str("ip", r.RemoteAddr).Str("path", r.URL.Path).Msg("Honeypot triggered")
 				return
 			}
@@ -520,12 +573,13 @@ func main() {
 			analysisInfo.RequestAllowed = false
 			analysisInfo.BlockReason = "rate limit exceeded"
 			recordBlocked(metricsRecorder, "rate-limit")
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalRateLimit)
 			log.Warn().Str("ip", getClientIP(r)).Str("host", r.Host).Str("path", r.URL.Path).Msg("Request rate limited")
-			writeError(w, pages, challengeStore, r, http.StatusTooManyRequests, "Too Many Requests")
+			writeError(w, pages, challengeSystem, r, http.StatusTooManyRequests, "Too Many Requests")
 			return
 		}
 
-		if runtime.requestQueue != nil {
+		if runtime.requestQueue != nil && !isLongLivedRequest(r) {
 			release, err := runtime.requestQueue.Acquire(r.Context())
 			if err != nil {
 				analysisInfo.RequestAllowed = false
@@ -536,7 +590,7 @@ func main() {
 				}
 				recordBlocked(metricsRecorder, "request-queue")
 				log.Warn().Err(err).Str("ip", getClientIP(r)).Str("host", r.Host).Str("path", r.URL.Path).Msg("Request rejected by queue")
-				writeError(w, pages, challengeStore, r, status, http.StatusText(status))
+				writeError(w, pages, challengeSystem, r, status, http.StatusText(status))
 				return
 			}
 			defer release()
@@ -556,12 +610,13 @@ func main() {
 					reason += ":" + decision.Rule
 				}
 				recordBlocked(metricsRecorder, reason)
+				recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalForbidden)
 				if ruleErr != nil {
 					log.Warn().Err(ruleErr).Str("rule", decision.Rule).Str("host", r.Host).Str("path", r.URL.Path).Msg("Dynamic rule evaluation failed closed")
 				} else {
 					log.Warn().Str("rule", decision.Rule).Str("reason", decision.Reason).Str("host", r.Host).Str("path", r.URL.Path).Msg("Request blocked by dynamic rule")
 				}
-				writeError(w, pages, challengeStore, r, http.StatusForbidden, "Forbidden")
+				writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
 				return
 			}
 		}
@@ -593,8 +648,9 @@ func main() {
 						analysisInfo.RequestAllowed = false
 						analysisInfo.BlockReason = fmt.Sprintf("Koda-Waf blocked: %s (%.1f%%)", pred.Label, pred.Score*100)
 						recordBlocked(metricsRecorder, "koda-waf")
+						recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalAttack)
 						log.Warn().Str("label", pred.Label).Float64("score", pred.Score).Str("ip", r.RemoteAddr).Str("path", r.URL.Path).Msg("Blocked by Koda-Waf")
-						writeError(w, pages, challengeStore, r, http.StatusForbidden, "Forbidden")
+						writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
 						return
 					}
 				}
@@ -626,8 +682,9 @@ func main() {
 						analysisInfo.RequestAllowed = false
 						analysisInfo.BlockReason = fmt.Sprintf("AI detected high-risk: %s (%.1f%%)", label, score*100)
 						recordBlocked(metricsRecorder, "goatai")
+						recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalAttack)
 						log.Warn().Str("label", label).Float64("score", score).Str("ip", r.RemoteAddr).Str("path", r.URL.Path).Msg("Blocked by local anomaly detector")
-						writeError(w, pages, challengeStore, r, http.StatusForbidden, "Forbidden")
+						writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
 						return
 					}
 				}
@@ -660,8 +717,9 @@ func main() {
 						analysisInfo.RequestAllowed = false
 						analysisInfo.BlockReason = fmt.Sprintf("Koda-2 detected anomaly: %s (%.1f%%)", pred.Label, pred.Score*100)
 						recordBlocked(metricsRecorder, "koda-2")
+						recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalAttack)
 						log.Warn().Str("label", pred.Label).Float64("score", pred.Score).Str("ip", r.RemoteAddr).Str("path", r.URL.Path).Msg("Blocked by Koda-2")
-						writeError(w, pages, challengeStore, r, http.StatusForbidden, "Forbidden")
+						writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
 						return
 					}
 				}
@@ -676,8 +734,9 @@ func main() {
 			analysisInfo.RequestAllowed = false
 			analysisInfo.BlockReason = fmt.Sprintf("WAF rule triggered: %s", ruleName)
 			recordBlocked(metricsRecorder, "waf:"+ruleName)
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalAttack)
 			log.Warn().Str("rule", ruleName).Str("ip", r.RemoteAddr).Str("host", r.Host).Msg("Request blocked by WAF")
-			writeError(w, pages, challengeStore, r, http.StatusForbidden, "Forbidden")
+			writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
 			return
 		}
 
@@ -686,13 +745,35 @@ func main() {
 
 		routeMatch, err := routeResolver.Resolve(host, r.URL.Path)
 		if err != nil {
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalNotFound)
 			log.Warn().Err(err).Str("host", host).Str("path", r.URL.Path).Msg("No route found for domain or path")
-			writeError(w, pages, challengeStore, r, http.StatusNotFound, "No route found")
+			writeError(w, pages, challengeSystem, r, http.StatusNotFound, "No route found")
 			return
 		}
 		if len(routeMatch.Targets) == 0 {
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalNotFound)
 			log.Warn().Str("host", host).Str("path", r.URL.Path).Msg("Route lookup returned no targets")
-			writeError(w, pages, challengeStore, r, http.StatusNotFound, "No route found")
+			writeError(w, pages, challengeSystem, r, http.StatusNotFound, "No route found")
+			return
+		}
+		if err := routeMatch.Policy.AllowsIP(getClientIP(r)); err != nil {
+			analysisInfo.RequestAllowed = false
+			analysisInfo.BlockReason = "access control"
+			recordBlocked(metricsRecorder, "access")
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalForbidden)
+			log.Warn().Err(err).Str("route", routeMatch.RouteKey).Str("host", host).Str("ip", getClientIP(r)).Msg("Request blocked by access control")
+			writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
+			return
+		}
+		if err := authorizeRouteIdentity(routeMatch, identity, cfg.Auth.Enabled); err != nil {
+			analysisInfo.RequestAllowed = false
+			analysisInfo.BlockReason = "identity scope"
+			recordBlocked(metricsRecorder, "identity")
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalForbidden)
+			log.Warn().Err(err).Str("route", routeMatch.RouteKey).Str("host", host).
+				Str("user", identityUsername(identity)).Str("ip", getClientIP(r)).
+				Msg("Request blocked by identity scope")
+			writeError(w, pages, challengeSystem, r, http.StatusForbidden, "Forbidden")
 			return
 		}
 		if !developerPluginRuntime.Evaluate(w, r, middleware.RequestMetadata{
@@ -702,6 +783,7 @@ func main() {
 			analysisInfo.RequestAllowed = false
 			analysisInfo.BlockReason = "developer plugin"
 			recordBlocked(metricsRecorder, "developer-plugin")
+			recordAbuseSignal(runtime.abuseDetector, getClientIP(r), abuse.SignalForbidden)
 			log.Warn().Str("route", routeMatch.RouteKey).Str("host", host).Str("path", r.URL.Path).Msg("Request stopped by developer plugin")
 			return
 		}
@@ -712,13 +794,13 @@ func main() {
 		}
 		primaryTarget := targetURLs[0]
 
-		log.Info().Str("host", host).Str("path", r.URL.Path).Str("target", primaryTarget).Int("targets", len(targetURLs)).Str("method", r.Method).Msg("Route resolved")
+		log.Debug().Str("host", host).Str("path", r.URL.Path).Str("target", primaryTarget).Int("targets", len(targetURLs)).Str("method", r.Method).Msg("Route resolved")
 
 		analysisInfo.TargetURL = primaryTarget
 		routeCache, err := policy.ResolveCache(runtime.cache, routeMatch.Policy.Cache)
 		if err != nil {
 			log.Error().Err(err).Str("route", routeMatch.RouteKey).Msg("Invalid resolved cache policy")
-			writeError(w, pages, challengeStore, r, http.StatusInternalServerError, "Invalid route policy")
+			writeError(w, pages, challengeSystem, r, http.StatusInternalServerError, "Invalid route policy")
 			return
 		}
 		cacheStore := cacheStores.Store(routeMatch.RouteKey, routeCache)
@@ -726,7 +808,7 @@ func main() {
 		routeBandwidth, err := policy.ResolveBandwidth(runtime.bandwidth, routeMatch.Policy.Bandwidth)
 		if err != nil {
 			log.Error().Err(err).Str("route", routeMatch.RouteKey).Msg("Invalid resolved bandwidth policy")
-			writeError(w, pages, challengeStore, r, http.StatusInternalServerError, "Invalid route policy")
+			writeError(w, pages, challengeSystem, r, http.StatusInternalServerError, "Invalid route policy")
 			return
 		}
 		if limiter := bandwidthLimiters.Limiter(routeMatch.RouteKey, routeBandwidth); limiter != nil {
@@ -769,18 +851,24 @@ func main() {
 		prepareForwardingHeaders(r, getClientIP(r))
 		if err := proxyHandler.Serve(w, r, routeMatch.RouteKey, targetURLs, func(res *http.Response) error {
 			if cfg.DebugOverlay && shouldInjectOverlay(res) {
-				body, err := io.ReadAll(res.Body)
+				body, err := io.ReadAll(io.LimitReader(res.Body, maxOverlayInjectBytes+1))
 				if err != nil {
 					return err
 				}
-				_ = res.Body.Close()
+				if len(body) > maxOverlayInjectBytes {
+					// Upstream understated its size, so stream it through
+					// untouched instead of buffering an unbounded response.
+					res.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), res.Body))
+				} else {
+					_ = res.Body.Close()
 
-				modifiedBody := debugoverlay.InjectOverlay(body, analysisInfo)
+					modifiedBody := debugoverlay.InjectOverlay(body, analysisInfo)
 
-				res.ContentLength = int64(len(modifiedBody))
-				res.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
-				res.Header.Del("Transfer-Encoding")
-				res.Body = io.NopCloser(bytes.NewReader(modifiedBody))
+					res.ContentLength = int64(len(modifiedBody))
+					res.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
+					res.Header.Del("Transfer-Encoding")
+					res.Body = io.NopCloser(bytes.NewReader(modifiedBody))
+				}
 			}
 
 			if !isCacheable || cacheStore == nil {
@@ -816,16 +904,25 @@ func main() {
 				metricsRecorder.RecordProxyError(err)
 			}
 			log.Error().Err(err).Int("status", status).Str("host", host).Str("path", r.URL.Path).Msg("Failed to proxy request to upstream")
-			writeError(w, pages, challengeStore, r, status, http.StatusText(status))
+			writeError(w, pages, challengeSystem, r, status, http.StatusText(status))
 		}
 	})
 
 	server := newProxyHTTPServer()
-	var proxyRootHandler http.Handler = http.DefaultServeMux
+	var proxyRootHandler http.Handler = abuseMiddleware(publicMux, cfg, trafficRuntime, metricsRecorder)
 	if cloudflareAccess != nil {
 		proxyRootHandler = cloudflareAccess.Middleware(proxyRootHandler)
 		log.Info().Msg("Cloudflare Access JWT enforcement enabled")
 	}
+	nextProxyHandler := proxyRootHandler
+	proxyRootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stackClass, ok := fingerprint.StackClass(r, proxiedByCloudflare); ok {
+			if connection, exists := fingerprint.FromContext(r.Context()); exists && connection.MarkLogged() {
+				log.Info().Str("stack_class", stackClass).Msg("TLS client stack fingerprint")
+			}
+		}
+		nextProxyHandler.ServeHTTP(w, r)
+	})
 	server.Handler = proxyRootHandler
 	var acmeServer *http.Server
 	if tlsManager != nil {
@@ -872,19 +969,27 @@ func main() {
 			port = ":8443"
 		}
 		server.Addr = port
-		if err := fingerprint.ConfigureHTTP2(server); err != nil {
-			log.Fatal().Err(err).Msg("Failed to configure HTTP/2 stack fingerprinting")
-		}
-		ln, err := net.Listen("tcp", port)
+		tcpListener, err := net.Listen("tcp", port)
 		if err != nil {
-			log.Fatal().Err(err).Str("port", port).Msg("Failed to listen for HTTPS")
+			log.Fatal().Err(err).Str("addr", port).Msg("Failed to listen for HTTPS")
+		}
+		// Configure HTTP/2 before cloning the config into tls.Server. The
+		// listener captures the raw ClientHello, while the HTTP/2 handoff
+		// records the decrypted client preface without changing certificate
+		// selection in tlsmanager.
+		server.TLSConfig = server.TLSConfig.Clone()
+		fingerprintListener := fingerprint.NewTLSListener(tcpListener, server.TLSConfig)
+		fingerprintListener.InstallContextHooks(server)
+		if err := fingerprint.ConfigureHTTP2(server, fingerprintListener); err != nil {
+			_ = tcpListener.Close()
+			log.Fatal().Err(err).Msg("Failed to configure fingerprint-aware HTTP/2")
 		}
 		log.Info().Str("port", port).Msg("Reverse proxy listening (HTTPS)")
-		serveErr = server.ServeTLS(fingerprint.WrapListener(ln), "", "")
+		serveErr = server.Serve(fingerprintListener)
 	} else {
-		addr := cfg.HTTPListenAddr()
-		server.Addr = addr
-		log.Info().Str("addr", addr).Msg("Reverse proxy listening (HTTP)")
+		port := ":8080"
+		server.Addr = port
+		log.Info().Str("port", port).Msg("Reverse proxy listening (HTTP)")
 		serveErr = server.ListenAndServe()
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -892,30 +997,38 @@ func main() {
 	}
 }
 
-// loadRequiredConfig refuses to start without a readable config file and
-// rejects public plaintext HTTP unless the operator has opted in.
-func loadRequiredConfig(path string) (*config.Config, error) {
-	cfg, err := config.Load(path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read %s: %w", path, err)
-	}
-	if err := cfg.ValidateListenSafety(); err != nil {
-		return nil, err
-	}
-	return cfg, nil
-}
-
+// newProxyHTTPServer builds the data-plane listener.
+//
+// ReadTimeout and WriteTimeout are absolute deadlines that cover the request and
+// response bodies, so enabling them by default would sever WebSocket upgrades,
+// SSE streams, and large transfers that this proxy is expected to carry. They
+// are therefore opt-in via NETGOAT_READ_TIMEOUT / NETGOAT_WRITE_TIMEOUT for
+// deployments that only serve short request/response cycles and want the extra
+// slow-body protection on top of ReadHeaderTimeout.
 func newProxyHTTPServer() *http.Server {
 	return &http.Server{
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		ReadHeaderTimeout: envDuration("NETGOAT_READ_HEADER_TIMEOUT", 10*time.Second),
+		ReadTimeout:       envDuration("NETGOAT_READ_TIMEOUT", 0),
+		WriteTimeout:      envDuration("NETGOAT_WRITE_TIMEOUT", 0),
+		IdleTimeout:       envDuration("NETGOAT_IDLE_TIMEOUT", 90*time.Second),
 		MaxHeaderBytes:    64 << 10,
 		Handler:           nil,
-		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
-			ctx = challenge.WithConnSessionID(ctx)
-			return fingerprint.WithConn(ctx, conn)
-		},
 	}
+}
+
+// envDuration reads a Go duration (for example "30s") and falls back to the
+// documented default when unset or unparseable.
+func envDuration(name string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed < 0 {
+		log.Warn().Str("env", name).Str("value", raw).Dur("using", fallback).Msg("Invalid duration; using default")
+		return fallback
+	}
+	return parsed
 }
 
 // configureTLSManager loads the optional static fallback and the certificates
@@ -1142,7 +1255,7 @@ func metricsEndpointPath(configured string) (string, bool) {
 		return fallback, false
 	}
 	switch path {
-	case "/", "/login", "/__netgoat/verify":
+	case "/", "/login", "/logout", "/__netgoat/verify":
 		return fallback, false
 	}
 	for _, char := range path {
@@ -1161,6 +1274,17 @@ func metricsEndpointPath(configured string) (string, bool) {
 
 func setupLogger(service string) {
 	noColor := os.Getenv("NO_COLOR") != ""
+	// Human-readable console output is only worth its cost when a person is
+	// watching. ConsoleWriter decodes every field through encoding/json to
+	// pretty-print it, which made logging the single largest CPU consumer in
+	// the request path under load. When stderr is not a terminal (containers,
+	// systemd, log shippers) emit plain JSON, which is far cheaper to produce
+	// and is what log aggregation actually wants.
+	if !isTerminal(os.Stderr) {
+		zerolog.TimeFieldFormat = time.RFC3339Nano
+		log.Logger = zerolog.New(os.Stderr).With().Timestamp().Str("service", service).Logger()
+		return
+	}
 	writer := zerolog.ConsoleWriter{
 		Out:        os.Stderr,
 		TimeFormat: "15:04:05",
@@ -1185,7 +1309,119 @@ func setupLogger(service string) {
 		}
 		return fmt.Sprintf("\x1b[2m%s=\x1b[0m", i)
 	}
-	log.Logger = zerolog.New(writer).With().Timestamp().Str("service", service).Logger()
+	base := zerolog.New(writer).With().Timestamp().Str("service", service)
+	// The level is applied after configuration loads (see applyLogLevel). Until
+	// then, keep info so startup problems are always visible.
+	log.Logger = base.Logger()
+}
+
+// applyLogLevel sets the global log level from configuration.
+//
+// debug_logs widens output to Debug for troubleshooting. access_log.enabled
+// controls only the per-request access log line (see logAccess), not the
+// global level: security events such as WAF matches, challenge decisions, and
+// blocked requests are logged at Info/Warn and must stay visible even when
+// access logging is off.
+func applyLogLevel(cfg *config.Config, service string) {
+	level := zerolog.InfoLevel
+	if cfg != nil && cfg.DebugLogs {
+		level = zerolog.DebugLevel
+	}
+	zerolog.SetGlobalLevel(level)
+	log.Info().Str("level", level.String()).Msg("Log level applied")
+}
+
+// logAccess emits the per-request access log line when access logging is on.
+// It is deliberately separate from the security-event logs so that disabling
+// it removes only the high-volume line, which is the expensive one.
+func logAccess(cfg *config.Config, r *http.Request, status int, bytes int64, elapsed time.Duration) {
+	if cfg != nil && !cfg.AccessLogEnabled() {
+		return
+	}
+	log.Info().
+		Str("client", getClientIP(r)).
+		Str("method", r.Method).
+		Str("host", requestHost(r.Host)).
+		Str("path", r.URL.RequestURI()).
+		Int("status", status).
+		Int64("bytes", bytes).
+		Dur("duration", elapsed).
+		Msg("Access")
+}
+
+// accessLogWriter records the status and byte count of a proxied response so
+// the access log line can report them. It is only installed when access
+// logging is enabled, so disabled deployments pay nothing.
+type accessLogWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *accessLogWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *accessLogWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// Status reports the response status, defaulting to 200 for a handler that
+// wrote a body without calling WriteHeader.
+func (w *accessLogWriter) Status() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+func (w *accessLogWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *accessLogWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// Hijack is required so that WebSocket and other protocol upgrades still work
+// when access logging is enabled; without it the proxy could not take over the
+// connection and upgrades would fail.
+func (w *accessLogWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	return hijacker.Hijack()
+}
+
+func (w *accessLogWriter) Push(target string, opts *http.PushOptions) error {
+	if pusher, ok := w.ResponseWriter.(http.Pusher); ok {
+		return pusher.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// isTerminal reports whether w is an interactive terminal, so logging can pick
+// between human-readable console output and structured JSON.
+func isTerminal(w *os.File) bool {
+	if w == nil {
+		return false
+	}
+	info, err := w.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func logLevelColor(level string) string {
@@ -1267,59 +1503,105 @@ func (s *errorPageStore) pick(r *http.Request) []byte {
 	return s.def
 }
 
-func writeError(w http.ResponseWriter, pages *errorPageStore, store *challenge.Store, r *http.Request, status int, fallback string) {
-	binding := challenge.BindingFromRequest(r)
+type challengeRuntime struct {
+	store            *challenge.Store
+	webBotAuth       *challenge.WebBotAuthVerifier
+	behindCloudflare bool
+}
 
-	if store.Satisfied(r, binding) {
-		if p := pages.pick(r); len(p) > 0 && isHTML(p) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+func (runtime *challengeRuntime) sessionBinding(r *http.Request, result *auth.AuthResult) (string, bool) {
+	if runtime == nil {
+		return "", false
+	}
+	binding, ok := fingerprint.SessionBinding(r, runtime.behindCloudflare)
+	if !ok {
+		return "", false
+	}
+	return zeroTrustChallengeBinding(binding, result), true
+}
+
+func writeError(w http.ResponseWriter, pages *errorPageStore, runtime *challengeRuntime, r *http.Request, status int, fallback string) {
+	if runtime == nil || runtime.store == nil || runtime.webBotAuth.VerifyRequest(r.Context(), r) {
+		writeUnchallengedError(w, pages, r, status, fallback)
+		return
+	}
+	binding, terminated := runtime.sessionBinding(r, nil)
+	if !terminated || runtime.store.IsVerified(binding) {
+		writeUnchallengedError(w, pages, r, status, fallback)
+		return
+	}
+	mismatch := fingerprint.BrowserStackMismatch(r, runtime.behindCloudflare)
+	issued := runtime.store.Create(binding, mismatch)
+	if issued == nil {
+		writeUnchallengedError(w, pages, r, status, fallback)
+		return
+	}
+	log.Info().Str("ip", getClientIP(r)).Int("difficulty", issued.Difficulty).Bool("stack_mismatch", mismatch).Msg("Issuing session proof-of-work")
+	writeChallengeResponse(w, r, issued, status, fallback)
+}
+
+func writeZeroTrustChallenge(w http.ResponseWriter, runtime *challengeRuntime, r *http.Request, binding string, terminated bool) {
+	var issued *challenge.Challenge
+	if runtime != nil && runtime.store != nil && terminated {
+		issued = runtime.store.Create(binding, fingerprint.BrowserStackMismatch(r, runtime.behindCloudflare))
+	}
+	writeChallengeResponse(w, r, issued, http.StatusForbidden, "Zero-trust verification required")
+}
+
+func writeChallengeResponse(w http.ResponseWriter, r *http.Request, issued *challenge.Challenge, status int, message string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if issued != nil && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
+		payload, err := challenge.MarshalChallenge(issued)
+		if err == nil {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
-			_, _ = w.Write(p)
+			_, _ = w.Write(payload)
 			return
 		}
-		http.Error(w, fallback, status)
-		return
 	}
-
-	ch := store.Create(binding)
-	log.Info().Bool("terminated", binding.Terminated).Int("difficulty", challengeDifficulty(ch)).Msg("Generating dynamic error page")
-	writeChallengeResponse(w, r, ch, status, fallback)
-}
-
-func writeZeroTrustChallenge(w http.ResponseWriter, store *challenge.Store, r *http.Request, binding challenge.SessionBinding) {
-	ch := store.Create(binding)
-	writeChallengeResponse(w, r, ch, http.StatusForbidden, "Zero-trust verification required")
-}
-
-func zeroTrustChallengeNeeded(store *challenge.Store, r *http.Request, result *auth.AuthResult, globalEnabled bool, binding challenge.SessionBinding) bool {
-	return auth.RequireZeroTrustChallenge(result, globalEnabled, store.Satisfied(r, binding))
-}
-
-func writeChallengeResponse(w http.ResponseWriter, r *http.Request, ch *challenge.Challenge, status int, fallback string) {
-	if challenge.WantsJSON(r) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write(challenge.RenderChallengeJSON(ch, status, fallback))
-		return
-	}
-	html := challenge.RenderDynamicErrorPage(ch, status, fallback)
+	html := challenge.RenderDynamicErrorPage(issued, status, message)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(html))
 }
 
-func challengeDifficulty(ch *challenge.Challenge) int {
-	if ch == nil {
-		return 0
+func writeUnchallengedError(w http.ResponseWriter, pages *errorPageStore, r *http.Request, status int, fallback string) {
+	if p := pages.pick(r); len(p) > 0 && isHTML(p) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write(p)
+		return
 	}
-	return ch.Difficulty
+	http.Error(w, fallback, status)
 }
 
-func zeroTrustSubject(result *auth.AuthResult) string {
+func zeroTrustChallengeBinding(sessionBinding string, result *auth.AuthResult) string {
 	if result == nil || !result.Authenticated || result.UserID <= 0 {
-		return ""
+		return sessionBinding
 	}
-	return "user:" + strconv.Itoa(result.UserID)
+	return sessionBinding + "|user:" + strconv.Itoa(result.UserID)
+}
+
+func proofOfWorkSecret() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv("NETGOAT_POW_SECRET"))
+	if raw == "" {
+		return nil, nil
+	}
+	encodings := []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.RawURLEncoding}
+	for _, encoding := range encodings {
+		decoded, err := encoding.DecodeString(raw)
+		if err == nil && len(decoded) == sha256.Size {
+			return decoded, nil
+		}
+		// A 64-character hex secret is also valid base64 syntax but decodes to
+		// 48 bytes, so keep checking the remaining representations.
+	}
+	if len(raw) == sha256.Size*2 {
+		if decoded, err := hex.DecodeString(raw); err == nil {
+			return decoded, nil
+		}
+	}
+	return nil, errors.New("secret must define exactly 32 bytes as base64 or 64 hex characters")
 }
 
 func isHTML(b []byte) bool {
@@ -1360,8 +1642,222 @@ func resolveAPIKey(cfg *config.Config) string {
 	return ""
 }
 
+// clientIPKey marks a request whose client IP has already been resolved.
+type clientIPKey struct{}
+
+// getClientIP returns the resolved client address for a request.
+//
+// Resolving it re-parses RemoteAddr, walks the trusted-proxy list, and builds a
+// fresh string. A single request calls this a dozen or more times (auth,
+// honeypot, rate limiting, WAF, access policy, forwarding headers, logging), so
+// the result is memoised on the request itself. That keeps the audit-relevant
+// value consistent across all call sites as well.
 func getClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if cached, ok := r.Context().Value(clientIPKey{}).(string); ok {
+		return cached
+	}
 	return clientAddressResolver.ClientIP(r)
+}
+
+// primeClientIP resolves the client address once and stores it on the request so
+// later getClientIP calls are free. Call it as early as possible in a handler.
+func primeClientIP(r *http.Request) string {
+	ip := clientAddressResolver.ClientIP(r)
+	*r = *r.WithContext(context.WithValue(r.Context(), clientIPKey{}, ip))
+	return ip
+}
+
+// serveMetricsRequest serves JSON or Prometheus metrics when the request path
+// matches the live metrics endpoint. AccessControl is enforced inside the
+// recorder before any metric data or error details are written.
+func serveMetricsRequest(w http.ResponseWriter, r *http.Request, runtime *trafficRuntimeState, recorder *metrics.Recorder) bool {
+	if runtime == nil || !runtime.metricsOn || recorder == nil || r == nil || r.URL == nil {
+		return false
+	}
+	switch r.URL.Path {
+	case runtime.metricsPath:
+		recorder.ServeJSON(w, r, runtime.metricsAccess)
+		return true
+	case runtime.metricsPath + ".prom":
+		recorder.ServePrometheus(w, r, runtime.metricsAccess)
+		return true
+	default:
+		return false
+	}
+}
+
+func handleLoginRequest(w http.ResponseWriter, r *http.Request, db *sql.DB, guard *auth.LoginGuard, recorder *metrics.Recorder, runtime *trafficRuntimeState, resolvedClientIP string) {
+	if runtime == nil {
+		runtime = (&trafficRuntime{}).Load()
+	}
+	if runtime.rateLimiter != nil && !runtime.rateLimiter.Allow(rateLimitKey(r, runtime.rateLimitKey)+"|login") {
+		recordBlocked(recorder, "login-rate-limit")
+		recordAbuseSignal(runtime.abuseDetector, resolvedClientIP, abuse.SignalRateLimit)
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		return
+	}
+	if runtime.requestQueue != nil {
+		release, err := runtime.requestQueue.Acquire(r.Context())
+		if err != nil {
+			status := http.StatusServiceUnavailable
+			if errors.Is(err, traffic.ErrQueueFull) {
+				status = http.StatusTooManyRequests
+			}
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+		defer release()
+	}
+	capture := metrics.WrapResponseWriter(w)
+	auth.HandleLoginWithGuardForIP(capture, r, db, guard, resolvedClientIP)
+	switch capture.Status() {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		recordAbuseSignal(runtime.abuseDetector, resolvedClientIP, abuse.SignalAuthFailure)
+	case http.StatusTooManyRequests:
+		recordAbuseSignal(runtime.abuseDetector, resolvedClientIP, abuse.SignalRateLimit)
+	}
+}
+
+func newLogoutHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		auth.HandleLogout(w, r, db)
+	}
+}
+
+func usesBasicAuthHeader(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	parts := strings.SplitN(r.Header.Get("Authorization"), " ", 2)
+	return len(parts) == 2 && parts[0] == "Basic"
+}
+
+// requestIsHTTPS reports whether the request reached the agent over TLS or via
+// a directly connected, explicitly trusted proxy that terminated TLS.
+func requestIsHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if clientAddressResolver == nil || !clientAddressResolver.TrustedPeer(r) {
+		return false
+	}
+	values := r.Header.Values("X-Forwarded-Proto")
+	if len(values) != 1 {
+		return false
+	}
+	proto := strings.TrimSpace(values[0])
+	if strings.Contains(proto, ",") {
+		return false
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+// checkRequestAuth rejects Basic credentials sent over plaintext instead of
+// accepting reusable passwords exposed to network observers. Cookie sessions
+// remain governed by their Secure/HttpOnly/SameSite attributes.
+func checkRequestAuth(r *http.Request, db *sql.DB) *auth.AuthResult {
+	if usesBasicAuthHeader(r) && !requestIsHTTPS(r) {
+		return &auth.AuthResult{}
+	}
+	return auth.Check(r, db)
+}
+
+// authorizeRouteIdentity enforces the identity scope of a resolved route.
+//
+// A per-user domain record makes "this host belongs to an account" an
+// authorization boundary instead of a label: by default only the owning
+// account may use it, and the scope can only be widened explicitly through
+// access.identity. Routes with no owner are untouched, so administrator routes
+// keep serving whatever the operator configured.
+func authorizeRouteIdentity(match *database.RouteMatch, identity *auth.AuthResult, authEnabled bool) error {
+	if match == nil {
+		return errors.New("route is required")
+	}
+
+	scope := policy.IdentityInherit
+	if match.Policy.Access != nil {
+		scope = policy.IdentityMode(strings.ToLower(strings.TrimSpace(string(match.Policy.Access.Identity))))
+		// An explicit IP allowlist is a positive operator grant: reaching here
+		// means AllowsIP already matched the client. Ownership restricts access
+		// to the owner *unless* the operator named other clients this way.
+		// A blocklist is not a grant, so it never widens access.
+		if policy.AccessMode(strings.ToLower(strings.TrimSpace(string(match.Policy.Access.Mode)))) == policy.AccessAllowlist &&
+			scope != policy.IdentityOwner {
+			return nil
+		}
+	}
+	owned := len(match.OwnerUserIDs) > 0
+
+	switch scope {
+	case policy.IdentityPublic:
+		// Explicitly public: ownership is informational only.
+		return nil
+	case policy.IdentityAuthenticated:
+		if identity != nil && identity.Authenticated {
+			return nil
+		}
+		return errors.New("an authenticated identity is required")
+	case policy.IdentityOwner:
+		if !owned {
+			// Declaring owner-only access without an owner must not silently
+			// fall back to public.
+			return errors.New("route declares owner-only access but has no owner")
+		}
+	case policy.IdentityInherit:
+		if !owned {
+			return nil
+		}
+	default:
+		// Unrecognised scopes fail closed on owned routes.
+		if !owned {
+			return nil
+		}
+	}
+
+	if !authEnabled {
+		// Ownership can never be proven without a login path, so the route is
+		// deliberately unreachable rather than silently public. An operator who
+		// wants it public must say access.identity: public.
+		return errors.New("local authentication is disabled, so an owner cannot be proven")
+	}
+	if identity == nil || !identity.Authenticated || identity.UserID <= 0 {
+		return errors.New("an authenticated owner is required")
+	}
+	for _, ownerID := range match.OwnerUserIDs {
+		if ownerID == identity.UserID {
+			return nil
+		}
+	}
+	return errors.New("requesting identity does not own this route")
+}
+
+// identityUsername returns a log-safe username for the request principal.
+func identityUsername(identity *auth.AuthResult) string {
+	if identity == nil || !identity.Authenticated {
+		return ""
+	}
+	return identity.Username
+}
+
+// isLongLivedRequest reports whether the request may hold its connection open
+// indefinitely (WebSocket upgrade, SSE/streaming accept). The request queue
+// keeps its slot until the handler returns, so charging long-lived streams
+// against a short request budget would exhaust it for ordinary traffic.
+func isLongLivedRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return true
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "text/event-stream")
 }
 
 func requestHost(hostport string) string {
@@ -1386,6 +1882,14 @@ func prepareForwardingHeaders(r *http.Request, resolvedClientIP string) {
 	// X-Real-IP independently of X-Forwarded-For, so leaving it intact would
 	// reintroduce spoofing even when forwarding chains are sanitized.
 	r.Header.Del("X-Real-IP")
+	// X-NetGoat-CIP is the canonical client address consumed by the dashboard
+	// for authentication rate limiting. It must always be derived here and
+	// never inherited from the client (a spoofed value would let an attacker
+	// rotate buckets and evade login throttling).
+	r.Header.Del("X-NetGoat-CIP")
+	if resolvedClientIP != "" {
+		r.Header.Set("X-NetGoat-CIP", resolvedClientIP)
+	}
 	if resolvedClientIP == "" || resolvedClientIP == directPeer {
 		r.Header.Del("X-Forwarded-For")
 		return
@@ -1403,6 +1907,13 @@ func safeLocalRedirect(raw, requestHost string) string {
 		return "/"
 	}
 	if parsed.Scheme != "" && parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "/"
+	}
+	// Browsers normalise a backslash in the path to "/" before resolving a
+	// relative reference, so "/\evil.example" becomes "//evil.example" and
+	// escapes to another origin even though it passed the checks above. Refuse
+	// any backslash instead of encoding it and hoping the browser agrees.
+	if strings.ContainsRune(parsed.Path, '\\') || strings.ContainsRune(parsed.RawQuery, '\\') {
 		return "/"
 	}
 	return parsed.RequestURI()
@@ -1486,8 +1997,7 @@ func shouldInjectOverlay(res *http.Response) bool {
 	if enc := strings.ToLower(strings.TrimSpace(res.Header.Get("Content-Encoding"))); enc != "" && enc != "identity" {
 		return false
 	}
-	const maxInjectBytes = 256 * 1024
-	if res.ContentLength < 0 || res.ContentLength > maxInjectBytes {
+	if res.ContentLength < 0 || res.ContentLength > maxOverlayInjectBytes {
 		return false
 	}
 	return true
@@ -1498,8 +2008,6 @@ func loadEnvFromFile(path string) {
 	if exe, err := os.Executable(); err == nil {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), ".env"))
 	}
-	candidates = append(candidates, filepath.Join("PinkDiamond", ".env"))
-
 	var data []byte
 	var err error
 	for _, p := range candidates {
@@ -1532,6 +2040,16 @@ func loadEnvFromFile(path string) {
 }
 
 const maxDomainsResponseBytes = 8 << 20
+
+const (
+	// maxChallengeVerifyBodyBytes bounds the challenge form so the endpoint
+	// cannot be used to make the agent buffer an arbitrarily large body.
+	maxChallengeVerifyBodyBytes = 16 << 10
+	// maxOverlayInjectBytes must match the Content-Length gate in
+	// shouldInjectOverlay; it re-checks the advertised size while reading, since
+	// an upstream can understate Content-Length or use chunked encoding.
+	maxOverlayInjectBytes = 256 * 1024
+)
 
 type streamPollSettings struct {
 	pollInterval     time.Duration
@@ -1570,11 +2088,13 @@ type domainRecord struct {
 }
 
 type subdomainRecord struct {
-	FullDomain string             `json:"full_domain"`
-	TargetURL  string             `json:"target_url"`
-	TargetURLs []string           `json:"target_urls"`
-	Policy     policy.RoutePolicy `json:"policy"`
-	Active     any                `json:"active"`
+	FullDomain     string             `json:"full_domain"`
+	TargetURL      string             `json:"target_url"`
+	TargetURLs     []string           `json:"target_urls"`
+	CertificatePEM string             `json:"certificate_pem"`
+	PrivateKeyPEM  string             `json:"private_key_pem"`
+	Policy         policy.RoutePolicy `json:"policy"`
+	Active         any                `json:"active"`
 }
 
 type wafRuleRecord struct {
@@ -1609,6 +2129,72 @@ func streamSettingsFromConfig(cfg *config.Config) streamPollSettings {
 		settings.maxRetryInterval = settings.pollInterval
 	}
 	return settings
+}
+
+func reportWAFStats(engine *waf.Engine, apiURL, apiKey string, every time.Duration) {
+	if engine == nil || strings.TrimSpace(apiURL) == "" {
+		return
+	}
+	if every < 5*time.Second {
+		every = 5 * time.Second
+	}
+	endpoint := strings.TrimSuffix(apiURL, "/") + "/waf-stats"
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for range ticker.C {
+		stats := engine.Stats()
+		if len(stats) == 0 {
+			continue
+		}
+		type sample struct {
+			Name    string `json:"name"`
+			AvgNs   uint64 `json:"avg_ns"`
+			Samples uint64 `json:"samples"`
+		}
+		payload := struct {
+			Rules []sample `json:"rules"`
+		}{}
+		for _, stat := range stats {
+			if stat.Samples == 0 {
+				continue
+			}
+			payload.Rules = append(payload.Rules, sample{
+				Name:    stat.Name,
+				AvgNs:   stat.AvgNs,
+				Samples: stat.Samples,
+			})
+		}
+		if len(payload.Rules) == 0 {
+			continue
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		addStreamAuthHeaders(req, apiKey)
+		// WAF stats use a dedicated egress credential (not the read key, not the
+		// config-write key). Unset means the stream server keeps the endpoint
+		// closed.
+		if statsKey := strings.TrimSpace(os.Getenv("WAF_STATS_KEY")); statsKey != "" {
+			req.Header.Set("X-Waf-Stats-Key", statsKey)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			log.Debug().Err(err).Msg("WAF stats upload failed")
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		cancel()
+	}
 }
 
 func connectToAPIStream(mgr *streaming.Manager, apiURL, apiKey string, settings streamPollSettings) {
@@ -1748,10 +2334,12 @@ func snapshotFromDomainsResponse(payload domainsResponse) streaming.ConfigSnapsh
 				continue
 			}
 			snapshot.Routes[subdomain.FullDomain] = streaming.RouteData{
-				Type:    "domain",
-				Target:  subdomain.TargetURL,
-				Targets: routeTargetsFromAPI(subdomain.TargetURL, subdomain.TargetURLs),
-				Policy:  subdomain.Policy.Clone(),
+				Type:           "domain",
+				Target:         subdomain.TargetURL,
+				Targets:        routeTargetsFromAPI(subdomain.TargetURL, subdomain.TargetURLs),
+				CertificatePEM: subdomain.CertificatePEM,
+				PrivateKeyPEM:  subdomain.PrivateKeyPEM,
+				Policy:         subdomain.Policy.Clone(),
 			}
 		}
 	}
@@ -1811,9 +2399,9 @@ func scopedWAFExpression(expression string, rawHosts []string) (string, []string
 	}
 	conditions := make([]string, len(hosts))
 	for index, host := range hosts {
-		conditions[index] = "Host == " + strconv.Quote(host)
+		conditions[index] = "host == " + wafscript.Quote(host)
 	}
-	return "(" + strings.Join(conditions, " || ") + ") && (" + expression + ")", hosts
+	return "(" + strings.Join(conditions, " or ") + ") and (" + expression + ")", hosts
 }
 
 func apiRecordActive(value any) bool {
@@ -2098,14 +2686,18 @@ func applyAgentConfigToConfig(cfg *config.Config, agentConfig streaming.AgentCon
 	cfg.KodaWaf.Enabled = agentConfig.KodaWaf.Enabled
 	cfg.KodaWaf.Threshold = agentConfig.KodaWaf.Threshold
 	cfg.KodaWaf.ModelPath = agentConfig.KodaWaf.ModelPath
+	cfg.KodaWaf.ModelSHA256 = agentConfig.KodaWaf.ModelSHA256
 	cfg.KodaWaf.ScalerPath = agentConfig.KodaWaf.ScalerPath
+	cfg.KodaWaf.ScalerSHA256 = agentConfig.KodaWaf.ScalerSHA256
 	cfg.KodaWaf.PythonScript = agentConfig.KodaWaf.PythonScript
 	cfg.KodaWaf.FeatureHeader = agentConfig.KodaWaf.FeatureHeader
 
 	cfg.Koda2.Enabled = agentConfig.Koda2.Enabled
 	cfg.Koda2.Threshold = agentConfig.Koda2.Threshold
 	cfg.Koda2.ModelPath = agentConfig.Koda2.ModelPath
+	cfg.Koda2.ModelSHA256 = agentConfig.Koda2.ModelSHA256
 	cfg.Koda2.ScalerPath = agentConfig.Koda2.ScalerPath
+	cfg.Koda2.ScalerSHA256 = agentConfig.Koda2.ScalerSHA256
 	cfg.Koda2.PythonScript = agentConfig.Koda2.PythonScript
 	cfg.Koda2.FeatureHeader = agentConfig.Koda2.FeatureHeader
 
@@ -2167,6 +2759,16 @@ func applyTrafficAgentConfigToConfig(cfg *config.Config, agentConfig streaming.A
 
 	cfg.Metrics.Enabled = agentConfig.Metrics.Enabled
 	cfg.Metrics.Path = agentConfig.Metrics.Path
+
+	enabled := agentConfig.AbuseDetection.Enabled
+	cfg.AbuseDetection.Enabled = &enabled
+	cfg.AbuseDetection.WindowSeconds = agentConfig.AbuseDetection.WindowSeconds
+	cfg.AbuseDetection.Threshold = agentConfig.AbuseDetection.Threshold
+	cfg.AbuseDetection.BlockSeconds = agentConfig.AbuseDetection.BlockSeconds
+	cfg.AbuseDetection.MaxBlockSeconds = agentConfig.AbuseDetection.MaxBlockSeconds
+	cfg.AbuseDetection.RepeatOffenseSeconds = agentConfig.AbuseDetection.RepeatOffenseSeconds
+	cfg.AbuseDetection.MaxTrackedClients = agentConfig.AbuseDetection.MaxTrackedClients
+	cfg.AbuseDetection.Allowlist = append([]string(nil), agentConfig.AbuseDetection.Allowlist...)
 }
 
 // applyConfigUpdates subscribes to config changes and applies them to the database.
