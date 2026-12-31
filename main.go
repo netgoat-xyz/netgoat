@@ -54,7 +54,7 @@ import (
 	"netgoat.xyz/agent/internal/tlsmanager"
 	"netgoat.xyz/agent/internal/traffic"
 	"netgoat.xyz/agent/internal/waf"
-	"netgoat.xyz/wafscript"
+	"netgoat.xyz/wafl"
 )
 
 var (
@@ -524,6 +524,10 @@ func main() {
 			Koda2Enabled:     koda2Detector != nil,
 			Koda2Threshold:   ifZero(cfg.Koda2.Threshold, 0.7),
 		}
+		r = r.WithContext(wafl.WithRequestMeta(r.Context(), wafl.RequestMeta{
+			ID:        analysisInfo.RequestID,
+			StartedAt: startTime,
+		}))
 
 		// identity is the authenticated principal for this request. It stays nil
 		// when local authentication is disabled, which is why ownership-scoped
@@ -2399,7 +2403,7 @@ func scopedWAFExpression(expression string, rawHosts []string) (string, []string
 	}
 	conditions := make([]string, len(hosts))
 	for index, host := range hosts {
-		conditions[index] = "host == " + wafscript.Quote(host)
+		conditions[index] = "request.host == " + wafl.QuoteString(host)
 	}
 	return "(" + strings.Join(conditions, " or ") + ") and (" + expression + ")", hosts
 }

@@ -10,10 +10,10 @@ require (
 	golang.org/x/net v0.65.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
-	netgoat.xyz/wafscript v0.0.0
+	netgoat.xyz/wafl v0.0.0
 )
 
-replace netgoat.xyz/wafscript => ../../wafscript
+replace netgoat.xyz/wafl => ../../wafl
 
 require (
 	github.com/dlclark/regexp2/v2 v2.14.0 // indirect

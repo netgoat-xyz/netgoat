@@ -600,11 +600,11 @@ func seedDefaults(db *sql.DB) error {
 			Expression string
 			Priority   int
 		}{
-			{"Block Admin", `path.raw.urldecode_rec.lower @prefix "/admin"`, 10},
-			{"Block SQL Injection", `any query.values.urldecode_rec.lower @sqli or path.raw.urldecode_rec.lower @sqli`, 20},
-			{"Block XSS", `any query.values.urldecode_rec.htmldecode.lower @xss or path.raw.urldecode_rec.lower @xss`, 20},
-			{"Block Path Traversal", `path.dotdot`, 20},
-			{"Block SSRF Metadata", `query.raw.urldecode_rec @contains "169.254.169.254"`, 20},
+			{"Block Admin", `request.path matches "(?i)^/admin"`, 10},
+			{"Block SQL Injection", `request.path matches "(?i)(union\\s+select|waitfor\\s+delay|or\\s+1=1|'\\s*or\\s*'|--)" or request.query["q"] matches "(?i)(union\\s+select|waitfor\\s+delay|or\\s+1=1|'\\s*or\\s*'|--)"`, 20},
+			{"Block XSS", `request.path matches "(?i)(<script|javascript:|onerror\\s*=|onload\\s*=)" or request.query["q"] matches "(?i)(<script|javascript:|onerror\\s*=|onload\\s*=)"`, 20},
+			{"Block Path Traversal", `request.path contains ".."`, 20},
+			{"Block SSRF Metadata", `request.path contains "169.254.169.254" or request.query["next"] contains "169.254.169.254" or request.query["url"] contains "169.254.169.254"`, 20},
 		}
 
 		for _, rule := range rules {

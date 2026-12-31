@@ -46,7 +46,7 @@ snapshot.
 - **Flexible routing.** Domain, wildcard, regex, and path-prefix routes with
   upstream target pools, round-robin load balancing, HTTP/TCP health checks,
   and safe-method retries.
-- **Layered protection.** WAFL/precompiled WAF rules, sandboxed
+- **Layered protection.** WAFL policy rules, sandboxed
   JavaScript/TypeScript dynamic rules, honeypot checks, optional GoatAI/Koda
   model detectors, Cloudflare Access JWT verification, and opt-in Cloudflare
   startup reconciliation.
@@ -421,7 +421,7 @@ Key defaults: `api.poll_interval` 5 s (retry backoff capped at
 ### Docker and Compose
 
 The build context must be the repository root so the Dockerfile can copy the
-sibling `wafscript` module:
+sibling `wafl` module:
 
 ```bash
 docker build -f services/netgoat/Dockerfile -t netgoat-agent .

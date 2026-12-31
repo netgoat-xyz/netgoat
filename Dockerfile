@@ -3,7 +3,7 @@
 FROM golang:1.27-alpine AS build
 RUN apk add --no-cache git
 WORKDIR /src
-COPY wafscript ./wafscript
+COPY wafl ./wafl
 COPY services/netgoat/go.mod services/netgoat/go.sum ./services/netgoat/
 WORKDIR /src/services/netgoat
 RUN --mount=type=cache,target=/go/pkg/mod \
