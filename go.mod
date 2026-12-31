@@ -13,7 +13,7 @@ require (
 	netgoat.xyz/wafl v0.0.0
 )
 
-replace netgoat.xyz/wafl => ../../wafl
+replace netgoat.xyz/wafl => ./wafl
 
 require (
 	github.com/dlclark/regexp2/v2 v2.14.0 // indirect

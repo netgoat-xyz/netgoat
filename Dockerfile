@@ -3,12 +3,11 @@
 FROM golang:1.27-alpine AS build
 RUN apk add --no-cache git
 WORKDIR /src
+COPY go.mod go.sum ./
 COPY wafl ./wafl
-COPY services/netgoat/go.mod services/netgoat/go.sum ./services/netgoat/
-WORKDIR /src/services/netgoat
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
-COPY services/netgoat/ ./
+COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -buildid=" -o /out/netgoat . \
@@ -18,13 +17,14 @@ FROM busybox:1.38.0-musl AS healthcheck
 
 FROM gcr.io/distroless/static-debian13:nonroot
 LABEL org.opencontainers.image.description="Minimal hardened NetGoat edge proxy runtime" \
-      org.opencontainers.image.base.name="gcr.io/distroless/static-debian13:nonroot"
+      org.opencontainers.image.base.name="gcr.io/distroless/static-debian13:nonroot" \
+      org.opencontainers.image.source="https://github.com/netgoat-xyz/netgoat"
 WORKDIR /app
 COPY --from=healthcheck /bin/busybox /busybox
 COPY --from=build --chown=nonroot:nonroot /out/netgoat /app/netgoat
 COPY --from=build --chown=nonroot:nonroot /out/database /app/database
-COPY --chown=nonroot:nonroot services/netgoat/public ./public
-COPY --chown=nonroot:nonroot services/netgoat/config.yml ./config.yml
+COPY --chown=nonroot:nonroot public ./public
+COPY --chown=nonroot:nonroot config.yml ./config.yml
 USER nonroot:nonroot
 EXPOSE 8080
 ENV NO_COLOR=1 \

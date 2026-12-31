@@ -24,7 +24,7 @@
   </a>
 </p>
 
-The NetGoat agent (`services/netgoat`, module `netgoat.xyz/agent`) is the Go
+The NetGoat agent (module `netgoat.xyz/agent`) is the Go
 edge data plane. It terminates TLS (optionally with ACME issuance), verifies
 Cloudflare Access assertions, authenticates local users, enforces traffic
 policy, proxies to upstream pools, and polls `stream-server` for routes, WAF
@@ -332,7 +332,6 @@ non-empty.
 ### Run locally
 
 ```bash
-cd services/netgoat
 cp .env.example .env       # optional; .env in the working directory is loaded at startup
 go run .
 ```
@@ -420,12 +419,12 @@ Key defaults: `api.poll_interval` 5 s (retry backoff capped at
 
 ### Docker and Compose
 
-The build context must be the repository root so the Dockerfile can copy the
-sibling `wafl` module:
+The build context is this repository root so the Dockerfile can copy the
+vendored `wafl` module:
 
 ```bash
-docker build -f services/netgoat/Dockerfile -t netgoat-agent .
-docker run --rm -p 8080:8080 -v "$PWD/deploy/netgoat.config.yml:/app/config.yml:ro" netgoat-agent
+docker build -t netgoat-agent .
+docker run --rm -p 8080:8080 -v "$PWD/config.yml:/app/config.yml:ro" netgoat-agent
 ```
 
 The production image is a static Go binary (`CGO_ENABLED=0`) on distroless
@@ -482,15 +481,7 @@ stack and verify the agent's `/__netgoat/metrics` health endpoint.
 
 ## Documentation
 
-- [NetGoat agent service guide](../../apps/docs/content/docs/services/netgoat.mdx)
-- [Request pipeline](../../apps/docs/content/docs/platform/request-pipeline.mdx)
-- [Identity and access](../../apps/docs/content/docs/platform/identity-and-access.mdx)
-- [Operations](../../apps/docs/content/docs/platform/operations.mdx)
-- [Middleware SDK v1](../../apps/docs/content/docs/platform/middleware-sdk.mdx)
-- [Developer plugins](../../apps/docs/content/docs/platform/developer-plugins.mdx)
-- [Security model](../../apps/docs/content/docs/platform/security-model.mdx)
-- [Distributed agents](../../apps/docs/content/docs/deployment/distributed.mdx)
-- Local guides: [operations](docs/operations.md), [middleware SDK](docs/middleware-sdk.md), [developer plugins](docs/developer-plugins.md)
+- Local guides: [operations](docs/operations.md), [middleware SDK](docs/middleware-sdk.md), [developer plugins](docs/developer-plugins.md), [release guide](docs/release.md)
 - [Environment template](.env.example), [default configuration](config.yml), [Dockerfile](Dockerfile), [contributing](CONTRIBUTING.md), [security](SECURITY.md)
 
 ## Roadmap

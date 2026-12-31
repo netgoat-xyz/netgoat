@@ -1,10 +1,4 @@
 # Optional MongoDB for local agent/stream-server development.
-# For the full NetGoat stack, use the workspace root instead:
-#
-#   cp .env.example .env
-#   docker compose up --build
-#
-# See ../../DOCKER.md
 services:
   mongodb:
     image: mongo:9.0.9
